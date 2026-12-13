@@ -33,6 +33,22 @@ $nowLocal = Get-Date -Format 'yyyy-MM-dd HH:mm'
 $orchDir = Split-Path -Parent $StatePath
 if (-not (Test-Path -LiteralPath $orchDir)) { [void](New-Item -ItemType Directory -Force -Path $orchDir) }
 
+$rigModePath = Join-Path $orchDir 'rig-mode.json'
+if (-not $CloseSession -and -not $LaunchWorker -and -not $MarkPaused) {
+    $rigOff = ($env:EFFTURBO_DISABLED -eq '1' -or $env:EFFTURBO_MODE -eq 'off')
+    $rigWhy = if ($rigOff) { 'env override' } else { '' }
+    if (-not $rigOff -and (Test-Path -LiteralPath $rigModePath -PathType Leaf)) {
+        try {
+            $rm = Get-Content -LiteralPath $rigModePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($rm.enabled -eq $false) { $rigOff = $true; $rigWhy = [string]$rm.reason }
+        } catch {}
+    }
+    if ($rigOff) {
+        Write-Output "ORCH PAUSED (RIG_MODE=OFF) | time=$nowLocal | reason=$rigWhy | re-enable: scripts\rig-toggle.ps1 -Action on"
+        exit 0
+    }
+}
+
 function Invoke-ConvApi {
     param([string]$Method, [hashtable]$Body)
     if (-not $hasApi) { throw "ConversationService unavailable (ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN not set)" }

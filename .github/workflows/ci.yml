@@ -25,6 +25,8 @@ jobs:
         run: npm test
       - name: Run reproducible local micro-benchmark
         run: npm run bench
+      - name: Run same-task A/B benchmark (OFF vs ON)
+        run: npm run bench:ab
 
   windows-selftests:
     runs-on: windows-latest

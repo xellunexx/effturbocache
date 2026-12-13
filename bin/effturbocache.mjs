@@ -18,15 +18,76 @@ function printHelp() {
   console.log(`effturbocache v1.0.0 — AgentOps Control Plane CLI
 
 Usage:
+  effturbocache toggle <on|off|status> [--reason "<text>"]
+                                                          Globally enable, bypass, or inspect EffTurboCache mode
   effturbocache codemap [--root <dir>] [--out <file>]     Generate 0-token @line CODEMAP.md
   effturbocache init-goal --pipeline <slug> --outcome "<text>" [--out <file>]
                                                           Scaffold agentops-goal/1 GOAL.json
-  effturbocache check-goal <path> [--verify]              Evaluate GOAL.json SHIP_LOCK (0=GOAL_MET, 2=LOCKED; --verify runs verify_cmd)
+  effturbocache check-goal <path> [--verify] [--force]    Evaluate GOAL.json SHIP_LOCK (0=GOAL_MET, 2=LOCKED; --verify runs verify_cmd)
   effturbocache proc-audit [--baseline <file> | --diff <file>] [--scope <substr>]
                                                           Snapshot or verify zero newly orphaned runtimes/servers
   effturbocache mcp-mem                                   Run portable SQLite FTS5 memory MCP server on stdio
   effturbocache doctor                                    Verify Node, Python FTS5, skills, codemap & plugin manifests
 `);
+}
+
+function getEffHome() {
+  return process.env.EFFTURBO_HOME || path.join(os.homedir(), ".effturbocache");
+}
+
+function getModeFilePath() {
+  return path.join(getEffHome(), "mode.json");
+}
+
+function getModeState() {
+  const modeEnv = String(process.env.EFFTURBO_MODE || "").trim().toLowerCase();
+  const disabledEnv = String(process.env.EFFTURBO_DISABLED || "").trim();
+  const modeFile = getModeFilePath();
+  if (disabledEnv === "1" || modeEnv === "off" || modeEnv === "disabled") {
+    return { enabled: false, source: "env", reason: "disabled via environment variable", path: modeFile };
+  }
+  if (modeEnv === "on" || modeEnv === "enabled") {
+    return { enabled: true, source: "env", reason: "enabled via environment variable", path: modeFile };
+  }
+  if (fs.existsSync(modeFile)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(modeFile, "utf8"));
+      return {
+        enabled: data.enabled !== false,
+        source: "mode.json",
+        reason: String(data.reason || ""),
+        path: modeFile
+      };
+    } catch {}
+  }
+  return { enabled: true, source: "default", reason: "", path: modeFile };
+}
+
+function cmdToggle(argv = []) {
+  const { pos, flags } = parseFlags(argv);
+  const action = String(pos[0] || "status").trim().toLowerCase();
+  const modeFile = getModeFilePath();
+  if (action === "status") {
+    const st = getModeState();
+    console.log(`EFFTURBO_MODE=${st.enabled ? "ON" : "OFF"} | source=${st.source} | path=${st.path}${st.reason ? ` | reason=${st.reason}` : ""}`);
+    process.exit(0);
+  }
+  if (action !== "on" && action !== "off") {
+    console.error("Usage: effturbocache toggle <on|off|status> [--reason \"<text>\"]");
+    process.exit(2);
+  }
+  const enabled = action === "on";
+  const reason = typeof flags.reason === "string" ? flags.reason : "";
+  const doc = {
+    schema: "effturbocache-mode/1",
+    enabled,
+    updated_utc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+    reason
+  };
+  fs.mkdirSync(path.dirname(modeFile), { recursive: true });
+  fs.writeFileSync(modeFile, JSON.stringify(doc, null, 2) + "\n", "utf8");
+  console.log(`EFFTURBO_MODE=${enabled ? "ON" : "OFF"} | path=${modeFile}${reason ? ` | reason=${reason}` : ""}`);
+  process.exit(0);
 }
 
 function parseFlags(argv) {
@@ -66,6 +127,11 @@ function findPython() {
 
 function cmdCodemap(argv) {
   const { flags } = parseFlags(argv);
+  const mode = getModeState();
+  if (!mode.enabled && !flags.force) {
+    console.log(`EFFTURBO_MODE=OFF | bypassed (codemap; source=${mode.source}; pass --force to run while off)`);
+    process.exit(0);
+  }
   const root = path.resolve(String(flags.root || process.cwd()));
   const out = path.resolve(String(flags.out || path.join(root, "CODEMAP.md")));
   const script = path.join(PKG_ROOT, "scripts", "gen-codemap.mjs");
@@ -130,6 +196,11 @@ function cmdInitGoal(argv) {
 
 function cmdCheckGoal(argv) {
   const { pos, flags } = parseFlags(argv);
+  const mode = getModeState();
+  if (!mode.enabled && !flags.force) {
+    console.log(`EFFTURBO_MODE=OFF | bypassed (check-goal; source=${mode.source}; pass --force to run while off)`);
+    process.exit(0);
+  }
   const runVerify = Boolean(flags.verify);
   const target = pos[0];
   if (!target) {
@@ -326,8 +397,10 @@ function cmdDoctor() {
   if (manErr) ok = false;
   rows.push(["manifests", manErr ? "FAIL" : "PASS", manErr || `${manifests.length}/${manifests.length} valid JSON`]);
 
-  const memHome = process.env.EFFTURBO_HOME || path.join(os.homedir(), ".effturbocache");
+  const memHome = getEffHome();
   rows.push(["memory_home", "INFO", memHome]);
+  const mode = getModeState();
+  rows.push(["mode", mode.enabled ? "PASS" : "INFO", `${mode.enabled ? "ON" : "OFF"} (source=${mode.source})`]);
 
   for (const [k, st, detail] of rows) {
     console.log(`${k.padEnd(14)} ${st.padEnd(6)} ${detail}`);
@@ -340,7 +413,8 @@ if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
   printHelp();
   process.exit(0);
 }
-if (sub === "codemap") cmdCodemap(rest);
+if (sub === "toggle") cmdToggle(rest);
+else if (sub === "codemap") cmdCodemap(rest);
 else if (sub === "init-goal") cmdInitGoal(rest);
 else if (sub === "check-goal") cmdCheckGoal(rest);
 else if (sub === "proc-audit") cmdProcAudit(rest);

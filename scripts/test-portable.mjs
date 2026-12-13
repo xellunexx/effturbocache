@@ -305,6 +305,62 @@ try {
     pass("npm pack --dry-run");
   }
 
+  // 8. Global toggle (on / off / status / env / --force)
+  {
+    const toggleHome = path.join(tmpDir, "toggle-home");
+    const envOn = { EFFTURBO_HOME: toggleHome };
+    const offRes = runCli(["toggle", "off", "--reason", "ab-test"], envOn);
+    assert.equal(offRes.status, 0, offRes.stderr);
+    assert.match(offRes.stdout, /EFFTURBO_MODE=OFF/);
+
+    const stRes = runCli(["toggle", "status"], envOn);
+    assert.equal(stRes.status, 0, stRes.stderr);
+    assert.match(stRes.stdout, /EFFTURBO_MODE=OFF/);
+
+    const bypassCodemap = runCli(["codemap", "--root", ROOT, "--out", path.join(tmpDir, "unused-cm.md")], envOn);
+    assert.equal(bypassCodemap.status, 0, bypassCodemap.stderr);
+    assert.match(bypassCodemap.stdout, /bypassed \(codemap/);
+
+    const bypassGoal = runCli(["check-goal", path.join(ROOT, "examples", "example-goal.json")], envOn);
+    assert.equal(bypassGoal.status, 0, bypassGoal.stderr);
+    assert.match(bypassGoal.stdout, /bypassed \(check-goal/);
+
+    const forcedGoal = runCli(["check-goal", path.join(ROOT, "examples", "example-goal.json"), "--force"], envOn);
+    assert.equal(forcedGoal.status, 2);
+    assert.match(forcedGoal.stdout, /SHIP_LOCKED/);
+
+    const onRes = runCli(["toggle", "on", "--reason", "restored"], envOn);
+    assert.equal(onRes.status, 0, onRes.stderr);
+    assert.match(onRes.stdout, /EFFTURBO_MODE=ON/);
+    pass("toggle on/off/status + bypass");
+  }
+
+  // 9. Reproducible offline same-task A/B benchmark
+  {
+    const abJson = path.join(tmpDir, "ab-summary.json");
+    const r = spawnSync(process.execPath, [path.join(ROOT, "scripts", "bench-ab.mjs"), "--json", abJson], {
+      cwd: ROOT,
+      encoding: "utf8"
+    });
+    assert.equal(r.status, 0, `bench-ab failed: ${r.stderr}\n${r.stdout}`);
+    assert.match(r.stdout, /BENCH-AB PASS/);
+    const data = JSON.parse(fs.readFileSync(abJson, "utf8"));
+    assert.ok(data.arm_on.discovery_bytes < data.arm_off.discovery_bytes);
+    assert.ok(data.arm_on.test_file_runs < data.arm_off.test_file_runs);
+    pass("bench-ab same-task comparison");
+  }
+
+  // 10. Live A/B runner --dry-run sanity
+  {
+    const r = spawnSync(process.execPath, [path.join(ROOT, "scripts", "bench-ab-live.mjs"), "--dry-run"], {
+      cwd: ROOT,
+      encoding: "utf8"
+    });
+    assert.equal(r.status, 0, `bench-ab-live dry-run failed: ${r.stderr}\n${r.stdout}`);
+    assert.match(r.stdout, /LIVE-AB DRYRUN READY/);
+    pass("bench-ab-live --dry-run");
+  }
+
   console.log(`PORTABLE TESTS PASS | ${passed}/${passed} assertions passed`);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });

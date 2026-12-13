@@ -9,6 +9,7 @@ logs/
 __pycache__/
 *.pyc
 orchestrator/state.json
+orchestrator/rig-mode.json
 orchestrator/status.md
 .env
 *.pem

@@ -9,8 +9,9 @@ A **cross-platform portable utility layer** (Node >= 18 CLI, regex navigation co
 ```bash
 git clone https://github.com/xellunexx/effturbocache.git
 cd effturbocache
-npm test        # 7/7 portable assertions (Windows / macOS / Linux)
-npm run bench   # reproducible local micro-benchmark (codemap, check-goal, FTS5 recall)
+npm test          # 10/10 portable assertions (Windows / macOS / Linux)
+npm run bench     # reproducible micro-benchmark (codemap, check-goal, FTS5 recall)
+npm run bench:ab  # reproducible same-task A/B run (EFFTURBO_MODE=off vs on on 15 files / 40 tests)
 ```
 
 On Windows PowerShell 5.1 (full orchestration rig selftests):
@@ -59,13 +60,36 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\verify\cla
 - **`rig_consolidate` privacy boundary:** Even if `GEMINI_API_KEY` or `ANTHROPIC_API_KEY` exist in the environment, external APIs are **never** contacted unless explicitly opted in via `allow_external_llm: true` or `EFFTURBO_ALLOW_EXTERNAL_LLM=1` (uses `x-goog-api-key` header, never URL query params). By default it tries local Ollama (`127.0.0.1:11434`) when `local_ollama_fallback: true` and falls back to offline deterministic summarization.
 - Pairs orthogonally with [`mksglu/context-mode`](https://github.com/mksglu/context-mode) (requires Node `>= 24.15.0`) for in-session tool output compression.
 
+### 6. Global On/Off Toggle (`effturbocache toggle`) & Live A/B Harness
+- Toggle the harness globally or per-environment without uninstalling:
+  - `effturbocache toggle off` / `effturbocache toggle on` / `effturbocache toggle status` (or set `EFFTURBO_MODE=off` / `EFFTURBO_DISABLED=1`).
+  - Pass `--force` to run `codemap` or `check-goal` explicitly while toggled off.
+  - On the Windows PowerShell rig, `scripts/rig-toggle.ps1 -Action off|on|status` switches the session orchestrator and syncs `~/.effturbocache/mode.json`.
+- **Run a real live LLM A/B test on the same fixture (`bench/fixture-ledger`):**
+  ```bash
+  node scripts/bench-ab-live.mjs --dry-run              # validates sandboxes & baseline fail (0 tokens)
+  node scripts/bench-ab-live.mjs --live --out report.json  # runs Claude CLI on arm-off vs arm-on and grades both
+  ```
+
 ---
 
 ## Reproducible Verification vs Author-Environment Observations
 
-- **Reproducible in this repo:**
-  - `npm test`: `7/7` cross-platform assertions (`doctor`, regex `codemap` + truncation warning, `check-goal --verify` + empty-evidence rejection, `proc-audit --baseline/--diff` orphan detection, `rig-mem` cloud-key isolation + local Ollama mock, `npm pack --dry-run`).
-  - `npm run bench`: `codemap` (`~106 ms` CLI spawn on this repo -> `4,767 B`), `check-goal` (`~42 ms` CLI spawn), `rig-mem` FTS5 recall (`0.44 ms` median, `0.63 ms` max over stdio RPC on 100 rows).
+- **Reproducible in this repo (`npm run bench:ab`, 15 source files / 10 test files / 40 baseline tests):**
+  - Same task: fix an inclusive `>= $1000` tax bug, add `GET /api/v1/reports/tax-summary` to `ROUTES`, and resolve an affected route-count contract assertion (`test/integration/contract-trap.test.mjs`).
+
+| Metric | Arm A (`EFFTURBO_MODE=off`) | Arm B (`EFFTURBO_MODE=on`) | Measured Delta |
+|---|---:|---:|---:|
+| **Discovery Reads (files)** | `25` | `5` | **`-80.0%`** |
+| **Discovery Read Size** | `24,788 B` (`~6,197` tok) | `5,491 B` (`~1,373` tok) | **`-77.8%`** |
+| **Pre-Flight Trap Caught** | `false` (`1` surprise test fail) | `true` (`contract-trap.test.mjs`) | **`0` surprise fails** |
+| **Test File Executions** | `30` (`3x` full suite) | `16` (`1` Tier 0 + `5` Tier 1 + `10` Tier 2) | **`-46.7%`** |
+| **Test Wall-Clock (ms)** | `1,178.6 ms` | `1,189.4 ms` | `+0.9%` *(suite <1.2s; closure overhead breaks even only on larger suites)* |
+| **Ship & Hygiene Gates** | unverified | `check-goal --verify` + `proc-audit CLEAN` | **PASS** |
+
+- **Additional reproducible checks:**
+  - `npm test`: `10/10` cross-platform assertions (`doctor`, `codemap` + truncation warning, `check-goal --verify`, `proc-audit --baseline/--diff`, `rig-mem` privacy boundary + Ollama mock, `npm pack`, `toggle on/off/status`, `bench:ab`, `bench:ab:live --dry-run`).
+  - `npm run bench`: `codemap` (`~106–155 ms`), `check-goal` (`~42–63 ms`), `rig-mem` FTS5 recall (`0.40 ms` median over stdio RPC on 100 rows).
   - `verify/briefs-v5-selftest/run-selftest.ps1`: `22/22` passing cases on Windows PowerShell 5.1.
   - `verify/claude-orch-selftest/run-selftest.ps1`: `47/47` passing assertions on Windows PowerShell 5.1.
 - **Author-environment telemetry (not independently reproducible from this repo):**

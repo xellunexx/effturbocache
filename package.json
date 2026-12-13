@@ -9,6 +9,8 @@
   "scripts": {
     "test": "node scripts/test-portable.mjs",
     "bench": "node scripts/bench-smoke.mjs",
+    "bench:ab": "node scripts/bench-ab.mjs",
+    "bench:ab:live": "node scripts/bench-ab-live.mjs",
     "doctor": "node bin/effturbocache.mjs doctor"
   },
   "files": [
@@ -16,7 +18,10 @@
     "README.md",
     "bin/",
     "skills/",
+    "bench/",
     "scripts/gen-codemap.mjs",
+    "scripts/bench-ab.mjs",
+    "scripts/bench-ab-live.mjs",
     "mcp/rig-mem/",
     "briefs/",
     "rules/",

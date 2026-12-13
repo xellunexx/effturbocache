@@ -1,0 +1,46 @@
+{
+  "schema": "agentops-goal/1",
+  "pipeline": "acme-billing",
+  "project": "acme-billing",
+  "human_outcome": "Customers can filter multi-currency invoices and download clean, formula-safe UTF-8 CSV exports from the billing dashboard with totals matching JSON reports.",
+  "distilled_by": "coordinator_simplified",
+  "updated_utc": "2026-12-14T00:00:00Z",
+  "requirements": [
+    {
+      "id": "REQ-01",
+      "title": "Filtered invoice query iterator with exact Decimal totals",
+      "source": "Sprint goal + Decimal accounting rule",
+      "acceptance_check": "iter_invoices supports date_from, date_to, currency filters and passes unit tests with zero float drift",
+      "owner_turn": "t1",
+      "status": "VERIFIED",
+      "evidence": "commit f8e2a10: 34 unit + 14 integration tests PASS (48/48)"
+    },
+    {
+      "id": "REQ-02",
+      "title": "Formula-safe streaming CSV serializer",
+      "source": "AC1 + Security policy",
+      "acceptance_check": "exporter.py streams UTF-8 BOM CSV, neutralizes leading =/+/-/@ cells, and passes tests.unit.test_exporter",
+      "owner_turn": "t2",
+      "status": "IN_PROGRESS",
+      "evidence": ""
+    },
+    {
+      "id": "REQ-03",
+      "title": "HTTP /api/v1/invoices/export.csv endpoint & error handling",
+      "source": "AC2",
+      "acceptance_check": "GET /api/v1/invoices/export.csv returns 200 attachment CSV on valid params and 400 on bad dates in integration tests",
+      "owner_turn": "t2",
+      "status": "PENDING",
+      "evidence": ""
+    },
+    {
+      "id": "REQ-04",
+      "title": "Clean merge to main, parity smoke & zero-orphan closeout",
+      "source": "Ship Gate + Rule K",
+      "acceptance_check": "feature branch merged to main, full TURBO_NO_CACHE=1 suite green, live health 200 OK, PROCESSES=0 left running",
+      "owner_turn": "t3",
+      "status": "PENDING",
+      "evidence": ""
+    }
+  ]
+}

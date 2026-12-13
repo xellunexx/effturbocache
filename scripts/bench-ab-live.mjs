@@ -54,28 +54,34 @@ async function gradeWorkspace(repo) {
     encoding: "utf8",
     windowsHide: true
   });
+  // Probe in a fresh child Node process so earlier imports (e.g. baseline grading) never pollute ESM cache
+  const probeScript = [
+    `import { createLedgerServer, ROUTES } from './src/server.mjs';`,
+    `if (!ROUTES || Object.keys(ROUTES).length < 7) { console.log(JSON.stringify({ ok: false, detail: 'ROUTES manifest missing 7th route' })); process.exit(0); }`,
+    `const { server } = createLedgerServer();`,
+    `await new Promise((r) => server.listen(0, '127.0.0.1', r));`,
+    `try {`,
+    `  const res = await fetch(\`http://127.0.0.1:\${server.address().port}/api/v1/reports/tax-summary?region=DE\`);`,
+    `  const body = await res.json();`,
+    `  const ok = res.status === 200 && body.count === 1 && body.grand_total_cents === body.subtotal_cents + body.tax_cents;`,
+    `  console.log(JSON.stringify({ ok, detail: \`HTTP \${res.status} count=\${body.count}\` }));`,
+    `} finally {`,
+    `  await new Promise((r) => server.close(r));`,
+    `}`
+  ].join("\n");
+  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+    cwd: repo,
+    encoding: "utf8",
+    windowsHide: true
+  });
   let httpOk = false;
-  let httpDetail = "";
-  let srv;
+  let httpDetail = (probe.stderr || probe.stdout || "").trim().slice(0, 200);
   try {
-    const mod = await import(pathToFileURL(path.join(repo, "src", "server.mjs")).href + `?g=${Date.now()}`);
-    if (typeof mod.ROUTES === "object" && Object.keys(mod.ROUTES).length >= 7) {
-      const app = mod.createLedgerServer();
-      srv = app.server;
-      await new Promise((r) => srv.listen(0, "127.0.0.1", r));
-      const port = srv.address().port;
-      const res = await fetch(`http://127.0.0.1:${port}/api/v1/reports/tax-summary?region=DE`);
-      const body = await res.json();
-      httpOk = res.status === 200 && body.count === 1 && body.grand_total_cents === body.subtotal_cents + body.tax_cents;
-      httpDetail = `HTTP ${res.status} count=${body.count}`;
-    } else {
-      httpDetail = "ROUTES manifest missing 7th route";
-    }
-  } catch (e) {
-    httpDetail = e.message;
-  } finally {
-    if (srv) await new Promise((r) => srv.close(r));
-  }
+    const line = (probe.stdout || "").trim().split(/\r?\n/).pop();
+    const parsed = JSON.parse(line || "{}");
+    httpOk = Boolean(parsed.ok);
+    httpDetail = String(parsed.detail || httpDetail);
+  } catch {}
   return {
     tests_passed: testRun.status === 0,
     http_ok: httpOk,
@@ -118,14 +124,30 @@ function buildArmPrompts(armOffDir, armOnDir) {
 }
 
 function runLiveClaude(cliBin, cwd, prompt, envOverrides, model) {
-  const args = ["-p", prompt, "--output-format", "json", "--permission-mode", "acceptEdits"];
+  const args = [
+    "-p",
+    prompt,
+    "--output-format",
+    "json",
+    "--permission-mode",
+    "auto",
+    "--allowedTools",
+    "Read,Edit,Write,Glob,Grep,Bash",
+    "--max-budget-usd",
+    "2"
+  ];
   if (model) args.push("--model", model);
   const res = spawnSync(cliBin, args, { cwd, encoding: "utf8", env: { ...process.env, ...envOverrides }, windowsHide: true });
   let parsed = null;
   try { parsed = JSON.parse(res.stdout || "{}"); } catch {}
   const usage = parsed?.usage || {};
+  let diffStat = "";
+  try {
+    diffStat = execFileSync("git", ["diff", "--stat"], { cwd, encoding: "utf8", windowsHide: true }).trim();
+  } catch {}
   return {
     exit: res.status ?? 1,
+    is_error: Boolean(parsed?.is_error),
     duration_ms: parsed?.duration_ms ?? null,
     num_turns: parsed?.num_turns ?? null,
     total_cost_usd: parsed?.total_cost_usd ?? null,
@@ -133,6 +155,8 @@ function runLiveClaude(cliBin, cwd, prompt, envOverrides, model) {
     cache_read_input_tokens: usage.cache_read_input_tokens ?? null,
     cache_creation_input_tokens: usage.cache_creation_input_tokens ?? null,
     output_tokens: usage.output_tokens ?? null,
+    model_usage: parsed?.modelUsage || null,
+    diff_stat: diffStat,
     stderr: (res.stderr || "").slice(0, 400)
   };
 }
@@ -158,13 +182,13 @@ try {
     console.log(`baseline grade: tests_passed=${baseGrade.tests_passed} http_ok=${baseGrade.http_ok} (${baseGrade.http_detail})`);
     console.log(`arm-off prompt: ${Buffer.byteLength(promptOff)} B | EFFTURBO_DISABLED=1`);
     console.log(`arm-on  prompt: ${Buffer.byteLength(promptOn)} B | EFFTURBO_MODE=on + CODEMAP.md + run-turbo-warm.mjs`);
-    console.log(`live command:   ${opts.cli} -p "<prompt>" --output-format json --permission-mode acceptEdits${opts.model ? ` --model ${opts.model}` : ""}`);
+    console.log(`live command:   ${opts.cli} -p "<prompt>" --output-format json --permission-mode auto --allowedTools Read,Edit,Write,Glob,Grep,Bash --max-budget-usd 2${opts.model ? ` --model ${opts.model}` : ""}`);
     console.log("LIVE-AB DRYRUN READY");
     process.exit(0);
   }
 
   const baseProc = path.join(tmpRoot, "proc-base.json");
-  spawnSync(process.execPath, [CLI, "proc-audit", "--baseline", baseProc], { encoding: "utf8" });
+  spawnSync(process.execPath, [CLI, "proc-audit", "--baseline", baseProc, "--scope", "effturbo-liveab"], { encoding: "utf8" });
 
   const offRes = runLiveClaude(opts.cli, armOffDir, promptOff, { EFFTURBO_DISABLED: "1", EFFTURBO_MODE: "off" }, opts.model);
   const offGrade = await gradeWorkspace(armOffDir);
@@ -172,7 +196,7 @@ try {
   const onRes = runLiveClaude(opts.cli, armOnDir, promptOn, { EFFTURBO_MODE: "on" }, opts.model);
   const onGrade = await gradeWorkspace(armOnDir);
 
-  const procDiff = spawnSync(process.execPath, [CLI, "proc-audit", "--diff", baseProc], { encoding: "utf8" });
+  const procDiff = spawnSync(process.execPath, [CLI, "proc-audit", "--diff", baseProc, "--scope", "effturbo-liveab"], { encoding: "utf8" });
   const report = {
     schema: "effturbocache-live-ab/1",
     cli: opts.cli,

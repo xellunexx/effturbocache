@@ -104,6 +104,31 @@ function Test-HoldsWorktree($Conv, [string]$WorkN, $Ident) {
     return [bool]($Conv.work -and (Get-CtNormPath $Conv.work) -eq $WorkN)
 }
 
+function Get-WaitingRunners($Conv) {
+    # Rig v2.2 WAITING, one rule for the idle loop and for every action that would close, pause or hand off a
+    # session: an idle session with no <LANE>\HANDOFF.md whose OWN verified lane-run runner (class 'ours': this
+    # session's window, lane-run.ps1 for this lane by its command line) is live, for at most waiting_max_minutes
+    # after its turn ended. Unverified runners never make a session WAITING (-StopSession cannot reach them).
+    $none = @()
+    if ($null -eq $Conv -or $Conv.state.runState -eq 'RUN_STATE_RUNNING') { return $none }
+    $ln = [string]$Conv.lane
+    if (-not $ln -or $ln -notmatch '^[A-Za-z0-9._-]+\z') { return $none }
+    if (Test-Path -LiteralPath (Join-Path $Ops "lanes\$ln\HANDOFF.md")) { return $none }
+    $cap = [double](Get-CtProp $ctx.Config 'waiting_max_minutes' 120)
+    $ef = [string](Get-CtProp $Conv.record 'exit_file' '')
+    if ($ef -and (Test-Path -LiteralPath $ef -PathType Leaf)) {
+        if (((Get-Date).ToUniversalTime() - (Get-Item -LiteralPath $ef).LastWriteTimeUtc).TotalMinutes -gt $cap) { return $none }
+    }
+    return @(Get-CtLaneRunners $ctx $Conv.record | Where-Object { $_.Class -eq 'ours' })
+}
+
+function Assert-NotWaiting($Conv, [string]$What) {
+    $w = @(Get-WaitingRunners $Conv)
+    if ($w.Count -gt 0) {
+        throw "Session $($Conv.id) is WAITING on its background run ($((@($w | ForEach-Object { "lane-run $($_.Tag) $($_.Pid)" })) -join ', ')) with no HANDOFF.md yet; $What would drop that run from tracking. Let it finish, or stop it first: claude-orch-tick.ps1 -StopSession $($Conv.id)"
+    }
+}
+
 $state = Load-State
 
 # --- ACTION MODE 1: Close & archive a finished session ---
@@ -114,6 +139,7 @@ if ($CloseSession) {
     if ($conv.state.runState -eq 'RUN_STATE_RUNNING') {
         throw "Session $CloseSession is RUNNING; archiving it would orphan a live worker (Rule K). Stop it first: claude-orch-tick.ps1 -StopSession $CloseSession"
     }
+    Assert-NotWaiting $conv 'closing it'
     Set-ClaudeArchived $ctx $CloseSession @($CloseTag)
     $rec = Get-SessionRec $state $CloseSession
     Set-SessionRec $state $CloseSession ([ordered]@{
@@ -133,6 +159,7 @@ if ($CloseSession) {
 # --- ACTION MODE 2: Pause a session awaiting human decision (do not archive, do not reprompt) ---
 if ($MarkPaused) {
     $rec = Get-SessionRec $state $MarkPaused
+    $c = $null
     $upd = ''
     $lane = ''
     try {
@@ -140,6 +167,7 @@ if ($MarkPaused) {
         $upd = [string]$c.state.updateTime
         $lane = $c.lane
     } catch {}
+    if ($c) { Assert-NotWaiting $c 'pausing it' }
     Set-SessionRec $state $MarkPaused ([ordered]@{
         lane          = if ($rec -and (Get-SafeProp $rec 'lane')) { [string]$rec.lane } else { $lane }
         project_id    = if ($rec -and (Get-SafeProp $rec 'project_id')) { [string]$rec.project_id } else { '' }
@@ -239,6 +267,7 @@ if ($LaunchWorker) {
             if ($pc.state.runState -eq 'RUN_STATE_RUNNING') {
                 throw "LAUNCH REFUSED: previous session $PreviousSessionId is RUNNING ($($pc.how)); hand off only a finished turn"
             }
+            Assert-NotWaiting $pc 'handing it off'
         }
 
         # Worker cwd = the lane's staged worktree (claude has no --cwd flag; the process starts in it)
@@ -311,7 +340,7 @@ if ($LaunchWorker) {
             if ($o.state.runState -eq 'RUN_STATE_RUNNING' -or $o.id -eq $PreviousSessionId) { continue }
             if ($o.lane -eq $laneName -or (Test-HoldsWorktree $o $workN $ident)) {
                 # idle + not closed = PAUSED_HUMAN or awaiting evaluation (a stale ledger 'RUNNING' is not the state)
-                $os = if ([string](Get-SafeProp (Get-SessionRec $state $o.id) 'status') -eq 'PAUSED_HUMAN') { 'PAUSED_HUMAN' } else { 'NEEDS_EVAL' }
+                $os = if ([string](Get-SafeProp (Get-SessionRec $state $o.id) 'status') -eq 'PAUSED_HUMAN') { 'PAUSED_HUMAN' } elseif (@(Get-WaitingRunners $o).Count -gt 0) { 'WAITING on its background run' } else { 'NEEDS_EVAL' }
                 throw "LAUNCH REFUSED: lane $($o.lane) / $($o.work) is held by mirror session $($o.id) ($os); hand it off with -PreviousSessionId $($o.id) or close it first"
             }
         }
@@ -385,6 +414,7 @@ if ($selfId) { [void]$ignoreSet.Add($selfId) }
 $running = New-Object 'System.Collections.Generic.List[object]'
 $toEval  = New-Object 'System.Collections.Generic.List[object]'
 $paused  = New-Object 'System.Collections.Generic.List[object]'
+$waiting = New-Object 'System.Collections.Generic.List[object]'
 
 foreach ($c in @($list)) {
     $cid = [string]$c.id
@@ -444,10 +474,26 @@ foreach ($c in @($list)) {
         continue
     }
 
-    # Evaluation context: transcript + last worker message + HANDOFF.md / QUESTIONS.md
-    $lm = Write-ClaudeLastMessageFile $ctx $c
     $handoffPath = if ($laneId) { Join-Path $Ops "lanes\$laneId\HANDOFF.md" } else { '' }
     $questPath   = if ($laneId) { Join-Path $Ops "lanes\$laneId\QUESTIONS.md" } else { '' }
+
+    # Rig v2.2 "never pause a worker waiting on a background task while HANDOFF.md is missing": a headless worker's
+    # claude -p exits at the end of its turn, but a lane-run runner it started (Win32_Process.Create, outside every
+    # job) keeps running. While such a runner of THIS session is live and there is no HANDOFF.md, the session is
+    # WAITING: not handed to the evaluator (which could only pause it, and would be re-run on it every tick), not
+    # written to the ledger. When the runner ends it is evaluated as usual.
+    $bg = @(Get-WaitingRunners $c)
+    if ($bg.Count -gt 0) {
+        $bgTxt = (@($bg | ForEach-Object { "lane-run $($_.Tag) $($_.Pid)" }) -join ', ')
+        $waiting.Add([pscustomobject]@{ Id=$cid; Lane=$laneId; ProjectId=$projId; Title=$cTitle; Runners=$bgTxt; Procs=@($bg | ForEach-Object { "lane-run $($_.Tag) $($_.Pid)" }) })
+        continue
+    }
+    # anything still running for this session that does not make it WAITING (unverified, past the cap, or with a
+    # HANDOFF.md already) is named on its NEEDS_EVAL line, so the evaluator never pauses blind
+    $bgAll = @(Get-CtLaneRunners $ctx $c.record)
+
+    # Evaluation context: transcript + last worker message + HANDOFF.md / QUESTIONS.md
+    $lm = Write-ClaudeLastMessageFile $ctx $c
     $toEval.Add([pscustomobject]@{
         Id          = $cid
         Lane        = $laneId
@@ -460,6 +506,7 @@ foreach ($c in @($list)) {
         Questions   = if ($questPath -and (Test-Path -LiteralPath $questPath)) { $questPath } else { '' }
         Result      = "$($lm.Message.Subtype)/is_error=$($lm.Message.IsError)/exit=$($lm.Message.ExitCode)"
         LastMessage = $lm.Path
+        Background  = (@($bgAll | ForEach-Object { "$(if ($_.Class -ne 'ours') { 'unverified ' })lane-run $($_.Tag) $($_.Pid)" }) -join ', ')
     })
 }
 
@@ -468,6 +515,7 @@ Save-State $state
 # Measured by recorded identity (host / orphaned worker / lane-run runners), never by assumption
 $liveProcs = New-Object 'System.Collections.Generic.List[string]'
 foreach ($r in $running) { foreach ($n in @($r.Procs)) { $liveProcs.Add("$n [$($r.Id.Substring(0, 8))]") } }
+foreach ($wt in $waiting) { foreach ($n in @($wt.Procs)) { $liveProcs.Add("$n [$($wt.Id.Substring(0, 8))]") } }
 $procLine = if ($liveProcs.Count -gt 0) {
     "PROCESSES: 0 stopped (none) | $($liveProcs.Count) left running (Claude mirror workers, operator-approved standing exception: $($liveProcs -join ', '))"
 } else {
@@ -477,11 +525,16 @@ $procLine = if ($liveProcs.Count -gt 0) {
 $md = New-Object 'System.Collections.Generic.List[string]'
 $md.Add("# AgentOps Session Orchestrator (Claude mirror)")
 $md.Add("")
-$md.Add("- **Tick:** $nowLocal Europe/Sofia | **Running:** $($running.Count) | **Needs Evaluation:** $($toEval.Count) | **Paused (Human):** $($paused.Count)")
+$md.Add("- **Tick:** $nowLocal Europe/Sofia | **Running:** $($running.Count) | **Needs Evaluation:** $($toEval.Count) | **Paused (Human):** $($paused.Count) | **Waiting (background run):** $($waiting.Count)")
 $md.Add("")
 if ($running.Count -gt 0) {
     $md.Add("## Running")
     foreach ($r in $running) { $md.Add("- ``$($r.Id)`` ($($r.Lane)) - $($r.Title) [$($r.How)]") }
+    $md.Add("")
+}
+if ($waiting.Count -gt 0) {
+    $md.Add("## Waiting (turn ended, no HANDOFF.md, its background lane-run still live)")
+    foreach ($wt in $waiting) { $md.Add("- ``$($wt.Id)`` ($($wt.Lane)) - $($wt.Title) [$($wt.Runners)]") }
     $md.Add("")
 }
 if ($toEval.Count -gt 0) {
@@ -497,8 +550,9 @@ if ($paused.Count -gt 0) {
 $md.Add($procLine)
 Write-CtText $StatusOut (($md -join "`r`n") + "`r`n")   # atomic replace
 
-Write-Output "ORCH TICK OK | time=$nowLocal | running=$($running.Count) | needs_eval=$($toEval.Count) | paused=$($paused.Count)"
+Write-Output "ORCH TICK OK | time=$nowLocal | running=$($running.Count) | needs_eval=$($toEval.Count) | paused=$($paused.Count) | waiting=$($waiting.Count)"
 foreach ($r in $running) { Write-Output "  RUNNING    $($r.Id) | lane=$($r.Lane) | $($r.Title) | held=$($r.How)" }
-foreach ($e in $toEval)  { Write-Output "  NEEDS_EVAL $($e.Id) | lane=$($e.Lane) | project=$($e.ProjectId) | handoff=$($e.Handoff) | transcript=$($e.Transcript) | result=$($e.Result) | last=$($e.LastMessage)" }
+foreach ($wt in $waiting) { Write-Output "  WAITING    $($wt.Id) | lane=$($wt.Lane) | no HANDOFF.md yet, background run live: $($wt.Runners)" }
+foreach ($e in $toEval)  { Write-Output "  NEEDS_EVAL $($e.Id) | lane=$($e.Lane) | project=$($e.ProjectId) | handoff=$($e.Handoff) | transcript=$($e.Transcript) | result=$($e.Result) | last=$($e.LastMessage)$(if ($e.Background) { " | background_live=$($e.Background)" })" }
 foreach ($p in $paused)  { Write-Output "  PAUSED     $($p.Id) | lane=$($p.Lane) | $($p.Note)" }
 exit 0

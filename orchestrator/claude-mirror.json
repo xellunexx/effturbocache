@@ -1,6 +1,6 @@
 {
   "schema": "agentops-claude-mirror/1",
-  "decisions": "D1=A Task Scheduler every 5 min | D2=A workers: --permission-mode auto --permission-prompts none | D3=A claude-opus-5-5 | D4=yes real smoke (Xel, 2026-12-13). Evaluator tightened to dontAsk + one wrapper after the adversarial review (S1-S5).",
+  "decisions": "D1=A Task Scheduler every 5 min | D2=A workers: --permission-mode auto --permission-prompts none | D3=A claude-opus-5-5 | D4=yes real smoke (Xel, 2026-12-13). Evaluator tightened to dontAsk + one wrapper after the adversarial review (S1-S5). Rig v2.2 parity (UPGRADE-FOR-CLAUDE-v2.2.md, 2026-12-13): every 3 min, evaluator on claude-sonnet-5-5 (workers stay claude-opus-5-5), opt-in claude-orch-run.ps1 -ReuseEvaluator rotated at 160k context tokens / 20 runs, wrapper codemap + ambush before every evaluator launch.",
   "claude_exe": "C:\\Users\\ochak\\.local\\bin\\claude.exe",
   "claude_prefix_args": [],
   "projects_dir": "",
@@ -9,6 +9,7 @@
   "max_concurrent": 2,
   "tick_timeout_minutes": 5,
   "interactive_quiet_minutes": 10,
+  "waiting_max_minutes": 120,
   "model_aliases": {
     "pro": "claude-opus-5-5",
     "opus": "claude-opus-5-5"
@@ -21,7 +22,7 @@
     "env": null
   },
   "evaluator": {
-    "model": "claude-opus-5-5",
+    "model": "claude-sonnet-5-5",
     "permission_args": ["--permission-mode", "dontAsk"],
     "max_budget_usd": 3,
     "timeout_minutes": 40,
@@ -35,7 +36,7 @@
       "Edit(briefs/*-claude-brief.md)",
       "Bash(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:/Users/ochak/agentops/scripts/claude-orch-evalcmd.ps1 *)"
     ],
-    "allowed_tools_note": "dontAsk = everything not listed here is denied (the allow list IS the boundary). The evaluator runs exactly one program: scripts/claude-orch-evalcmd.ps1, a fixed surface whose paths are derived from its own location and whose every argument is validated ([CmdletBinding()] rejects -Config/-Ops/-StatePath/-EmitWorkerPath/-ReceiptPath). Measured 2026-12-13 on claude 2.1.337: PowerShell() allow rules never pre-approve a script run or a nested powershell, Bash() rules with forward-slash paths do, chaining a non-read-only command after an allowed one is denied. Edit(path) rules also govern the Write tool; paths are relative to the evaluator cwd (= Ops). Mirror lane ids end in -claude.",
+    "allowed_tools_note": "dontAsk = everything not listed here is denied (the allow list IS the boundary). The evaluator runs exactly one program: scripts/claude-orch-evalcmd.ps1, a fixed surface whose paths are derived from its own location and whose every argument is validated ([CmdletBinding()] rejects -Config/-Ops/-StatePath/-EmitWorkerPath/-ReceiptPath). Measured 2026-12-13 on claude 2.1.337: PowerShell() allow rules never pre-approve a script run or a nested powershell, Bash() rules with forward-slash paths do, chaining a non-read-only command after an allowed one is denied. Edit(path) rules also govern the Write tool; paths are relative to the evaluator cwd (= Ops). Mirror lane ids end in -claude. Rig v2.2: the wrapper itself runs node scripts/gen-codemap.mjs and scripts/check-test-ambush.ps1 (codemap / ambush actions, every path derived from the lane's STAGE.json); no new allow rule, and node is never runnable directly.",
     "disallowed_tools": [
       "Bash(git *)",
       "PowerShell",

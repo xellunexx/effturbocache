@@ -4,7 +4,10 @@ param(
     [string]$StatePath = '',
     [string]$StatusOut = '',
     [switch]$TickOnly,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$ReuseEvaluator,
+    [int]$MaxContextTokens = 160000,
+    [int]$MaxTurns = 20
 )
 # claude-orch-run.ps1 - scheduled entrypoint of the AgentOps v5 Claude mirror orchestrator
 # (replaces orchestrator\antigravity-sidecar.json: "builtin schedule" + agentapi new-conversation).
@@ -17,6 +20,13 @@ param(
 # Mirror workers the evaluator launches go through Win32_Process.Create on purpose (they outlive the run; the
 # operator-approved standing exception) and are reported, measured, in the PROCESSES line.
 # -TickOnly: never start the evaluator. -DryRun: print the evaluator command line instead of running it.
+# -ReuseEvaluator (opt-in, Rig v2.2; only the scheduled task installed with claude-orch-schedule.ps1 -ReuseEvaluator
+# passes it): continue the run's OWN previous evaluator session (claude -p --resume, prompt = only the new tick
+# output) so its cached prefix stays warm between 3-minute ticks, and rotate to a fresh session once that session
+# reached -MaxTurns evaluator runs (20) or its last call's context reached -MaxContextTokens (160000 = input +
+# cache write + cache read). State: <orchestrator>\claude-orch-runs\evaluator-session.json, written only with the
+# flag. Rotation only stops resuming the old id; it never closes, archives or touches any other session (manual
+# callers, Xel's sessions and mirror workers included). A failed or killed evaluator run is never resumed.
 # A mutex keyed by the ledger path stops overlapping runs (Task Scheduler also uses MultipleInstances=IgnoreNew).
 # Log: <orchestrator>\claude-orch-runs\<yyyy-MM-dd>.log (+ <evalId>.prompt.md / .result.json / .stderr.txt).
 # Exit: 0 ok / skipped | 1 tick failed, evaluator failed or timed out.
@@ -118,19 +128,67 @@ function Invoke-ClaudeOrchRun {
     $e = Get-CtProp $ctx.Config 'evaluator' $null
     $promptRel = [string](Get-CtProp $e 'prompt_file' 'orchestrator\claude-orch-prompt.md')
     $promptSrc = if ([System.IO.Path]::IsPathRooted($promptRel)) { $promptRel } else { Join-Path $Ops $promptRel }
+    # Opt-in reuse (-ReuseEvaluator): resume the run's own previous evaluator session while it is under both caps
+    $sessFile = Join-Path $runDir 'evaluator-session.json'
+    $resume = $false
+    $prevRuns = 0
+    # A resumed run never re-reads the prompt, so the session is bound to the exact instructions it started with:
+    # the prompt file and the evaluator config section (model, permission args, allow/deny lists)
+    $instrSha = ''
+    if ($ReuseEvaluator) {
+        $ib = [System.Text.Encoding]::UTF8.GetBytes((Read-CtText $promptSrc) + "`n" + ((Get-CtProp $ctx.Config 'evaluator' $null) | ConvertTo-Json -Depth 8 -Compress))
+        $instrSha = [System.BitConverter]::ToString(([System.Security.Cryptography.SHA256]::Create()).ComputeHash($ib)).Replace('-', '').ToLowerInvariant()
+    }
     $evalId = [guid]::NewGuid().ToString()
-    $promptFile = Join-Path $runDir "$evalId.prompt.md"
-    $outFile    = Join-Path $runDir "$evalId.result.json"
-    $errFile    = Join-Path $runDir "$evalId.stderr.txt"
+    if ($ReuseEvaluator) {
+        $es = $null
+        try { $es = Read-CtJson $sessFile } catch { $es = $null }
+        $esId = [string](Get-CtProp $es 'session_id' '')
+        if ($null -ne $es) {
+            $esRuns = [long]0; $esCtx = [long]0
+            $okRuns = [long]::TryParse([string](Get-CtProp $es 'runs' ''), [ref]$esRuns)
+            $okCtx = [long]::TryParse([string](Get-CtProp $es 'last_context_tokens' ''), [ref]$esCtx)
+            $why = ''
+            if ($esId -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z' -or -not $okRuns -or -not $okCtx -or $esRuns -lt 1 -or $esCtx -lt 0) {
+                $why = 'unreadable reuse state'   # never a throw: a bad file must not stop every later run
+            }
+            elseif ($esRuns -ge $MaxTurns) { $why = "turns ($esRuns >= $MaxTurns)" }
+            elseif ($esCtx -ge $MaxContextTokens) { $why = "context ($esCtx >= $MaxContextTokens tokens)" }
+            elseif ([string](Get-CtProp $es 'instructions_sha256' '') -cne $instrSha) { $why = 'prompt or evaluator config changed' }
+            elseif (-not (Get-ClaudeTranscriptPath $ctx $esId $Ops)) { $why = 'no transcript of the previous evaluator session' }
+            if ($why) {
+                $rot = "ORCH ROTATED | prev=$esId | runs=$esRuns | context=$esCtx | reason=$why | next=fresh-session"
+                if ($DryRun) {
+                    Write-Output "$rot | dry-run: state kept"   # a dry run never changes the reuse state
+                } else {
+                    Write-RunLog $rot
+                    Write-Output $rot
+                    Remove-Item -LiteralPath $sessFile -Force -ErrorAction SilentlyContinue
+                }
+            } else {
+                $resume = $true; $evalId = $esId; $prevRuns = $esRuns
+            }
+        }
+    }
+    $fileId = if ($resume) { "$evalId.r$($prevRuns + 1)" } else { $evalId }
+    $promptFile = Join-Path $runDir "$fileId.prompt.md"
+    $outFile    = Join-Path $runDir "$fileId.result.json"
+    $errFile    = Join-Path $runDir "$fileId.stderr.txt"
     $fence = '```'
-    $promptBody = (Read-CtText $promptSrc) + "`r`n`r`n## Tick output (this run, $(Get-Date -Format 'yyyy-MM-dd HH:mm') Europe/Sofia)`r`n`r`n$fence`r`n" + ($tickOut -join "`r`n") + "`r`n$fence`r`n"
+    $tickBlock = "## Tick output (this run, $(Get-Date -Format 'yyyy-MM-dd HH:mm') Europe/Sofia)`r`n`r`n$fence`r`n" + ($tickOut -join "`r`n") + "`r`n$fence`r`n"
+    $promptBody = if ($resume) {
+        # The instructions are already this session's first prompt (the cached prefix); a resumed run sends only the tick
+        "Next scheduled tick of the AgentOps Claude mirror. Same instructions, boundary and hard limits as the first prompt of this session (orchestrator\claude-orch-prompt.md); evaluate ONLY the sessions in the tick output below, then end with the Rule K PROCESSES line.`r`n`r`n" + $tickBlock
+    } else {
+        (Read-CtText $promptSrc) + "`r`n`r`n" + $tickBlock
+    }
     Write-CtText $promptFile $promptBody
 
-    $argv = Get-ClaudeEvaluatorArgv $ctx $evalId
+    $argv = Get-ClaudeEvaluatorArgv $ctx $evalId -Resume:$resume
     $argLine = ConvertTo-CtArgLine $argv
     $exe = [string](Get-CtProp $ctx.Config 'claude_exe' '')
     if ($DryRun) {
-        Write-Output "CLAUDE ORCH RUN DRYRUN | needs_eval=$needs | evaluator=$evalId"
+        Write-Output "CLAUDE ORCH RUN DRYRUN | needs_eval=$needs | evaluator=$evalId | resume=$resume"
         Write-Output "  cwd: $Ops"
         Write-Output "  cmd: `"$exe`" $argLine < `"$promptFile`""
         Write-ProcLine @()
@@ -140,6 +198,9 @@ function Invoke-ClaudeOrchRun {
     $env:AGENTOPS_ORCH_SELF_ID = $evalId   # inherited by the evaluator and the ticks it runs
     $timeoutMin = [double](Get-CtProp $e 'timeout_minutes' 40)
     Write-RunLog "evaluator start id=$evalId needs_eval=$needs timeout=${timeoutMin}m"
+    # in flight: the reuse state is removed now and written back only after a successful turn, so a run killed
+    # from outside (logoff, task limit) leaves nothing that would resume an interrupted session
+    if ($ReuseEvaluator) { Remove-Item -LiteralPath $sessFile -Force -ErrorAction SilentlyContinue }
     $proc = Start-JobbedChild $exe $argLine $Ops $promptFile $outFile $errFile
     $stopped = ''
     if (-not $proc.WaitForExit([int]($timeoutMin * 60 * 1000))) {
@@ -159,7 +220,26 @@ function Invoke-ClaudeOrchRun {
     $exitTxt = if ($stopped) { 'killed' } else { [string]$proc.ExitCode }
     Write-RunLog "evaluator end id=$evalId exit=$exitTxt subtype=$subtype is_error=$isErr denials=$denials cost_usd=$cost`r`n    $($text -replace "`r?`n", "`r`n    ")"
     if ($subtype -ne 'success' -or $isErr -eq 'True') { $script:RunExit = 1 }
-    Write-Output "CLAUDE ORCH RUN OK | needs_eval=$needs | evaluator=$evalId | exit=$exitTxt | subtype=$subtype | is_error=$isErr | denials=$denials | cost_usd=$cost"
+    $reuseTxt = ''
+    if ($ReuseEvaluator) {
+        if ($stopped -or $subtype -ne 'success' -or $isErr -eq 'True') {
+            # never resume a failed / killed evaluator turn: the next run starts fresh
+            Remove-Item -LiteralPath $sessFile -Force -ErrorAction SilentlyContinue
+            $reuseTxt = ' | reuse=dropped (run failed)'
+        } elseif ([string](Get-CtProp $res 'session_id' $evalId) -cne $evalId) {
+            # the CLI answered under another session id (a fork): resuming $evalId later would skip this turn
+            $reuseTxt = " | reuse=dropped (session id changed to $([string](Get-CtProp $res 'session_id' '')))"
+        } else {
+            $ctxTok = Get-CtTranscriptContext (Get-ClaudeTranscriptPath $ctx $evalId $Ops)
+            $runsNow = $prevRuns + 1
+            Write-CtText $sessFile ((([ordered]@{ schema = 'agentops-claude-eval-session/1'; session_id = $evalId; runs = $runsNow
+                last_context_tokens = $ctxTok; max_turns = $MaxTurns; max_context_tokens = $MaxContextTokens; instructions_sha256 = $instrSha
+                updated = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') }) | ConvertTo-Json) + "`r`n")
+            $reuseTxt = " | reuse=$(if ($resume) { 'resumed' } else { 'new' }) runs=$runsNow/$MaxTurns context=$ctxTok/$MaxContextTokens"
+        }
+        Write-RunLog "evaluator reuse id=$evalId$reuseTxt"
+    }
+    Write-Output "CLAUDE ORCH RUN OK | needs_eval=$needs | evaluator=$evalId | exit=$exitTxt | subtype=$subtype | is_error=$isErr | denials=$denials | cost_usd=$cost$reuseTxt"
     Write-Output "  result: $outFile"
     Write-ProcLine @($stopped)
 }

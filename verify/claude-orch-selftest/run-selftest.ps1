@@ -17,6 +17,9 @@ param(
 # command line (Invoke-Proc), never PowerShell 5.1's '&', which splits an argument at an embedded double quote.
 # T32-T40 (2026-12-13 fix design v2): argument injection, brief header / DEPLOY guard, runner binding, git identity,
 # staged-index launch rule, Invoke-CtNative.
+# T41-T44 (2026-12-13 Rig v2.2 parity): Brief v5.1 warm-prefix worker briefs, wrapper codemap + ambush (and the
+# launch refusal on an ambush), 3-minute schedule plan / Sonnet evaluator / opt-in evaluator reuse with rotation,
+# WAITING (turn ended, no HANDOFF.md, background lane-run live).
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File run-selftest.ps1 [-Engine pwsh] [-Keep]
 # Output: one "[Txx] PASS|FAIL" line per case, then "CLAUDE MIRROR SELFTEST engine=.. cases=N failed=M". Exit = failed.
 # ASCII only.
@@ -322,6 +325,18 @@ try {
     if ($gitSetup.Count -gt 0) { throw ('sandbox git fixture failed: ' + ($gitSetup -join ' | ')) }
     [System.IO.File]::WriteAllText($emptyIn, '', $enc)
     Copy-Item -Path (Join-Path $fxOps '*') -Destination $ops -Recurse -Force
+    # the sandbox project's live checkout is the sandbox repo (wrapper codemap/ambush tie work to it by git common dir)
+    $envDemo = Join-Path $ops 'maps\demo\env.json'
+    [System.IO.File]::WriteAllText($envDemo, ([System.IO.File]::ReadAllText($envDemo) -replace '"liveCheckout":\s*"[^"]*"', ('"liveCheckout": ' + (ConvertTo-Json $repoMain))), $enc)
+    # ...and is re-staged like a real profile change: every STAGE.json records the new env.json sha (CANON's drift check)
+    $envSha = (Get-FileHash -LiteralPath $envDemo -Algorithm SHA256).Hash.ToLowerInvariant()
+    foreach ($sjf in @(Get-ChildItem -LiteralPath (Join-Path $ops 'lanes') -Recurse -Filter 'STAGE.json' -ErrorAction SilentlyContinue)) {
+        $sjo = Get-Content -LiteralPath $sjf.FullName -Raw | ConvertFrom-Json
+        if ($null -ne $sjo.PSObject.Properties['env'] -and $null -ne $sjo.env.PSObject.Properties['envjson_sha256']) {
+            $sjo.env.envjson_sha256 = $envSha
+            [System.IO.File]::WriteAllText($sjf.FullName, ($sjo | ConvertTo-Json -Depth 12), $enc)
+        }
+    }
     Set-StageWork $work
     [System.IO.File]::WriteAllText((Join-Path $ops 'lanes\ag-lane-t1\STAGE.json'),
         (([ordered]@{ schema = 'agentops-stage/1'; lane = 'ag-lane-t1'; project = 'demo'; work = $agWork }) | ConvertTo-Json), $enc)
@@ -364,10 +379,11 @@ try {
     $ev['timeout_minutes'] = 1
 
     # Sandbox copy of the mirror scripts + gates for the wrapper (it derives Ops from its own location)
-    foreach ($f in @('_claude-transport.ps1', 'claude-orch-tick.ps1', 'claude-orch-evalcmd.ps1', 'claude-worker-host.ps1', 'lane-run.ps1', '_lane-common.ps1')) {
+    foreach ($f in @('_claude-transport.ps1', 'claude-orch-tick.ps1', 'claude-orch-evalcmd.ps1', 'claude-worker-host.ps1', 'lane-run.ps1', '_lane-common.ps1', 'gen-codemap.mjs', 'check-test-ambush.ps1')) {
         Copy-Item -LiteralPath (Join-Path $repo "scripts\$f") -Destination (Join-Path $ops 'scripts') -Force
     }
     Copy-Item -Path (Join-Path $repo 'briefs\check-brief-*.ps1') -Destination (Join-Path $ops 'briefs') -Force
+    Copy-Item -LiteralPath (Join-Path $repo 'briefs\WORKER-PREFIX-v5.md') -Destination (Join-Path $ops 'briefs') -Force   # v5.1: CANON emits it at byte 0
     Copy-Item -Path (Join-Path $repo 'briefs\SHELL-*.md') -Destination (Join-Path $ops 'briefs') -Force
     Copy-Item -LiteralPath $cfgPath -Destination (Join-Path $orch 'claude-mirror.json') -Force
 
@@ -555,7 +571,7 @@ try {
     Add-Result 'T15' ($doneC -and ($t.Text -match "NEEDS_EVAL $sidC") -and ($lastTxt -match 'source: transcript') -and ($lastTxt -match 'HANDOFF: PARTIAL \(from transcript\)')) 'result JSON without "result": last message recovered from the transcript' ($t.Text + "`n" + $lastTxt)
 
     $o = Invoke-Run $cfgPath @('-DryRun')
-    Add-Result 'T16' (($o.Exit -eq 0) -and ($o.Text -match 'CLAUDE ORCH RUN DRYRUN \| needs_eval=1') -and ($o.Text -match '-p --session-id [0-9a-f-]{36} --output-format json --model claude-opus-5-5') -and ($o.Text -match '--permission-mode dontAsk') -and ($o.Text -match '--max-budget-usd 3') -and ($o.Text -match '"Bash\(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:/Users/ochak/agentops/scripts/claude-orch-evalcmd\.ps1 \*\)"') -and ($o.Text -match '--disallowedTools(\s+(?!--)\S+)*\s+Edit\(lanes/\*-claude/out/\*\*\)(\s|$)') -and ($o.Text -notmatch 'git -C') -and ($o.Text -notmatch '--add-dir')) 'claude-orch-run -DryRun (production evaluator section): dontAsk, budget, wrapper-only allow rule, out\ deny rule, no git -C, no --add-dir' $o.Text
+    Add-Result 'T16' (($o.Exit -eq 0) -and ($o.Text -match 'CLAUDE ORCH RUN DRYRUN \| needs_eval=1') -and ($o.Text -match '-p --session-id [0-9a-f-]{36} --output-format json --model claude-sonnet-5-5') -and ($o.Text -match '--permission-mode dontAsk') -and ($o.Text -match '--max-budget-usd 3') -and ($o.Text -match '"Bash\(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:/Users/ochak/agentops/scripts/claude-orch-evalcmd\.ps1 \*\)"') -and ($o.Text -match '--disallowedTools(\s+(?!--)\S+)*\s+Edit\(lanes/\*-claude/out/\*\*\)(\s|$)') -and ($o.Text -notmatch 'git -C') -and ($o.Text -notmatch '--add-dir')) 'claude-orch-run -DryRun (production evaluator section): dontAsk, budget, wrapper-only allow rule, out\ deny rule, no git -C, no --add-dir' $o.Text
 
     # ---------- T26 evaluator timeout: killed through the safe taskkill helper, measured ----------
     $o = Invoke-Run $cfgFast @()
@@ -936,6 +952,211 @@ try {
         $ok = ($r.Exit -ne 0) -and ($r.Text -match 'LAUNCH REFUSED') -and ($r.Text -match 'staged') -and (-not $sid) `
             -and [bool]$script:s6 -and ($ra.Exit -ne 0) -and ($ra.Text -match 'LAUNCH REFUSED') -and ($ra.Text -match 'closed or handed off') -and (-not $sidA) -and ((Get-RegCount) -eq $nBefore)
         return [pscustomobject]@{ Ok = $ok; Detail = "$($r.Text)`narchived previous: $($ra.Text)" }
+    }
+
+    # ---------- T41 Brief v5.1 warm-prefix worker briefs ----------
+    Invoke-Case 'T41' 'Brief v5.1 warm prefix: CANON (repo and the wrapper''s sandbox copy) writes the prefix at byte 0 of the .worker.md; the one header reader parses it (Prefix=v5.1); a session launched from it keeps the BRIEF header as summary and lane | turn | kind as title; a moved, doubled or not-first prefix header is refused' {
+        $fails = New-Object 'System.Collections.Generic.List[string]'
+        $pfx1 = ([System.IO.File]::ReadAllLines((Join-Path $repo 'briefs\WORKER-PREFIX-v5.md')))[0]
+        if ($pfx1 -cne '# AGENTOPS WORKER v5.1 -- STATIC WARM PREFIX') { $fails.Add("prefix first line is '$pfx1'") }
+        $wc = Invoke-Wrapper @('-Action', 'gate-canon', '-Brief', ($ops + '/briefs/fx-claude-brief.md').Replace('\', '/'))
+        if ($wc.Exit -ne 0 -or $wc.Text -notmatch 'CANON OK' -or $wc.Text -notmatch 'prefix=v5\.1') { $fails.Add("wrapper gate-canon: exit $($wc.Exit) $($wc.Text)") }
+        foreach ($wb in @($workerBrief, $fxWorker)) {
+            $tx = [System.IO.File]::ReadAllText($wb, $enc)
+            if (-not ($tx.StartsWith($pfx1 + "`r`n") -or $tx.StartsWith($pfx1 + "`n"))) { $fails.Add("$(Split-Path -Leaf $wb) does not start with the prefix line") }
+            $h = Get-CtBriefHeader $tx
+            if ($h.Why -or $h.Prefix -ne 'v5.1' -or -not $h.Lane -or $h.Kind -ne 'FIX') { $fails.Add("$(Split-Path -Leaf $wb) header: why='$($h.Why)' prefix=$($h.Prefix) lane=$($h.Lane) kind=$($h.Kind)") }
+            if (Test-CtBriefDeploy $tx $h.Kind) { $fails.Add("$(Split-Path -Leaf $wb): the warm prefix trips the DEPLOY guard") }
+        }
+        $tx = [System.IO.File]::ReadAllText($workerBrief, $enc)
+        $hdrLine = ([regex]::Match($tx, '(?m)^# BRIEF v5 \|[^\r\n]*')).Value
+        $body = $tx.Substring($pfx1.Length).TrimStart("`r", "`n")
+        foreach ($v in @(@('moved', $body.Replace($hdrLine, $hdrLine + "`r`n" + $pfx1)), @('doubled', ($pfx1 + "`r`n" + $tx)), @('not-first', ("intro`r`n" + $tx)))) {
+            $hv = Get-CtBriefHeader $v[1]
+            if (-not $hv.Why -or $hv.Why -notmatch 'AGENTOPS WORKER') { $fails.Add("$($v[0]) prefix header not refused (why='$($hv.Why)')") }
+        }
+        $rec = Get-SessionRecord $s2   # S2 was launched by the tick from the prefixed demo-brief.worker.md (FX1)
+        if ($null -eq $rec -or [string]$rec.summary -notmatch '^# BRIEF v5 \| demo-lane-t1 \| turn \d+ \| FIX' -or [string]$rec.title -notmatch '^demo-lane-t1 \| turn \d+ \| FIX') {
+            $fails.Add("S2 record: summary='$(if ($rec) { $rec.summary })' title='$(if ($rec) { $rec.title })'")
+        }
+        return [pscustomobject]@{ Ok = ($fails.Count -eq 0); Detail = ($fails -join "`n") }
+    }
+
+    # ---------- T42 wrapper codemap + ambush ----------
+    Invoke-Case 'T42' 'wrapper codemap + ambush (Rig v2.2): CODEMAP.md written only to <Ops>\maps\<project> from the lane''s STAGE.json work; -Out / -Root / -Work are binding errors; non -claude lane, non-plain or unknown project, a subfolder or another repository''s worktree as work, and unknown action refused; launch refuses a STAGE.json/brief project mismatch before any map is written; AMBUSH OK on a clean worktree; an ambushed brief is reported and refused at launch (nothing launched)' {
+        $fails = New-Object 'System.Collections.Generic.List[string]'
+        $fxW = $fxWorker.Replace('\', '/')
+        $appDir = Join-Path $xWork 'src'
+        [void](New-Item -ItemType Directory -Force -Path $appDir)
+        $appFile = Join-Path $appDir 't42app.mjs'
+        [System.IO.File]::WriteAllText($appFile, "export function t42Hello() { return 1; }`n", $enc)
+        $mapOut = Join-Path $ops 'maps\demo\CODEMAP.md'
+        if (Test-Path -LiteralPath $mapOut) { Remove-Item -LiteralPath $mapOut -Force }
+        $evil = Join-Path $box 'evil-codemap.md'
+        $testFile = Join-Path $xWork 'test\t42count.test.mjs'
+        $orig = [System.IO.File]::ReadAllBytes($fxWorker)
+        try {
+            $m1 = Invoke-Wrapper @('-Action', 'codemap', '-Lane', 'fx-claude')
+            $mapTxt = if (Test-Path -LiteralPath $mapOut) { [System.IO.File]::ReadAllText($mapOut) } else { '' }
+            if ($m1.Exit -ne 0 -or $mapTxt -notmatch 't42app') { $fails.Add("codemap fx-claude: exit $($m1.Exit), map has t42app=$($mapTxt -match 't42app'): $($m1.Text)") }
+            $m2 = Invoke-Wrapper @('-Action', 'codemap', '-Lane', 'fx-claude', '-Out', $evil.Replace('\', '/'))
+            $m3 = Invoke-Wrapper @('-Action', 'codemap', '-Lane', 'fx-claude', '-Root', 'C:/Windows')
+            if ($m2.Exit -eq 0 -or $m3.Exit -eq 0 -or (Test-Path -LiteralPath $evil)) { $fails.Add("-Out/-Root bound: $($m2.Exit) $($m3.Exit) evil=$(Test-Path -LiteralPath $evil)") }
+            $m4 = Invoke-Wrapper @('-Action', 'codemap', '-Lane', 'ag-lane-t1')
+            if ($m4.Exit -ne 2 -or $m4.Text -notmatch 'ending in -claude') { $fails.Add("non -claude lane: $($m4.Exit) $($m4.Text)") }
+            Set-Stage 'fx-claude' @{ project = '..\evil' }
+            $m5 = Invoke-Wrapper @('-Action', 'codemap', '-Lane', 'fx-claude')
+            Set-Stage 'fx-claude' @{ project = 'demo' }
+            if ($m5.Exit -ne 2 -or $m5.Text -notmatch 'plain project name') { $fails.Add("bad project: $($m5.Exit) $($m5.Text)") }
+            # work must be, by git, the top of a linked worktree of the PROJECT's repository; project must be known
+            Set-Stage 'fx-claude' @{ work = $appDir }   # a subfolder of a real worktree (*-wt\ path): not its top
+            $m8 = Invoke-Wrapper @('-Action', 'codemap', '-Lane', 'fx-claude')
+            Set-Stage 'fx-claude' @{ work = $xWork }
+            if ($m8.Exit -ne 2 -or $m8.Text -notmatch 'not the top of its git worktree' -or $m8.Text -match '--- codemap') { $fails.Add("subfolder work: $($m8.Exit) $($m8.Text)") }
+            $oRepo = Join-Path $box 't42-other'; $oWt = Join-Path $box 't42-other-wt\x'
+            [void](New-Item -ItemType Directory -Force -Path $oRepo)
+            foreach ($ga in @(@('init', '-q', '-b', 'main'), @('config', 'user.name', 'selftest'), @('config', 'user.email', 'selftest@example.invalid'),
+                              @('config', 'commit.gpgsign', 'false'), @('config', 'core.hooksPath', (Join-Path $box 'nohooks')), @('commit', '-q', '--allow-empty', '-m', 'init'),
+                              @('worktree', 'add', '-q', '-b', 'x', $oWt))) { $null = Invoke-Git (@('-C', $oRepo) + $ga) }
+            Set-Stage 'fx-claude' @{ work = $oWt }      # a real linked worktree, but of ANOTHER repository
+            $m9 = Invoke-Wrapper @('-Action', 'codemap', '-Lane', 'fx-claude')
+            Set-Stage 'fx-claude' @{ work = $xWork; project = 'nosuchproject' }
+            $m10 = Invoke-Wrapper @('-Action', 'codemap', '-Lane', 'fx-claude')
+            Set-Stage 'fx-claude' @{ project = 'demo' }
+            if ($m9.Exit -ne 2 -or $m9.Text -notmatch 'is not a worktree of project .demo.' -or $m9.Text -match '--- codemap') { $fails.Add("other-repo work: $($m9.Exit) $($m9.Text)") }
+            if ($m10.Exit -ne 2 -or $m10.Text -notmatch 'has no readable' -or (Test-Path -LiteralPath (Join-Path $ops 'maps\nosuchproject'))) { $fails.Add("unknown project: $($m10.Exit) $($m10.Text)") }
+            # launch: STAGE.json project must equal the brief's project BEFORE the map is written
+            $altMap = Join-Path $ops 'maps\demo2'
+            [void](New-Item -ItemType Directory -Force -Path $altMap)
+            Copy-Item -LiteralPath (Join-Path $ops 'maps\demo\env.json') -Destination (Join-Path $altMap 'env.json') -Force
+            Set-Stage 'fx-claude' @{ project = 'demo2' }
+            $nB = Get-RegCount
+            $l0 = Invoke-Wrapper @('-Action', 'launch', '-Brief', $fxW)
+            Set-Stage 'fx-claude' @{ project = 'demo' }
+            if ($l0.Exit -ne 2 -or $l0.Text -notmatch "STAGE\.json project 'demo2' != the brief's project 'demo'" -or $l0.Text -match '--- codemap' -or (Test-Path -LiteralPath (Join-Path $altMap 'CODEMAP.md')) -or (Get-RegCount) -ne $nB) { $fails.Add("project/brief mismatch launch: $($l0.Exit) $($l0.Text)") }
+            Remove-Item -LiteralPath $altMap -Recurse -Force -ErrorAction SilentlyContinue
+            $m6 = Invoke-Wrapper @('-Action', 'node', '-Lane', 'fx-claude')
+            if ($m6.Exit -eq 0 -or $m6.Text -match '--- codemap') { $fails.Add("unknown action ran: $($m6.Text)") }
+            $m7 = Invoke-Wrapper @('-Action', 'ambush', '-Brief', $fxW, '-Work', 'C:/Windows')
+            if ($m7.Exit -eq 0 -or $m7.Text -match '--- ambush') { $fails.Add("-Work bound: $($m7.Text)") }
+            $a1 = Invoke-Wrapper @('-Action', 'ambush', '-Brief', $fxW)
+            if ($a1.Exit -ne 0 -or $a1.Text -notmatch 'AMBUSH OK') { $fails.Add("clean ambush: $($a1.Exit) $($a1.Text)") }
+            # ambushed: the brief ingests items while a READ-ONLY test asserts an exact count
+            [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $testFile))
+            [System.IO.File]::WriteAllText($testFile, "import assert from 'node:assert';`nassert.equal(items.length, 120);`n", $enc)
+            $tx = [System.IO.File]::ReadAllText($fxWorker, $enc)
+            $tx2 = ([regex]'(?m)^(## 1\. [^\r\n]*\r?\n)').Replace($tx, ('${1}' + "Ingest 120 new SKUs into the catalog.`r`n"), 1)
+            [System.IO.File]::WriteAllText($fxWorker, $tx2, $enc)
+            $a2 = Invoke-Wrapper @('-Action', 'ambush', '-Brief', $fxW)
+            if ($a2.Exit -ne 0 -or $a2.Text -notmatch 'AMBUSH WARN' -or $a2.Text -notmatch 'AMB01' -or $a2.Text -notmatch 't42count\.test\.mjs') { $fails.Add("ambushed brief not reported: $($a2.Exit) $($a2.Text)") }
+            $nBefore = Get-RegCount
+            $l1 = Invoke-Wrapper @('-Action', 'launch', '-Brief', $fxW)
+            if ($l1.Exit -ne 2 -or $l1.Text -notmatch 'AMBUSH WARN: READ-ONLY tests' -or $l1.Text -notmatch '--- codemap' -or $l1.Text -match 'LAUNCHED OK' -or (Get-RegCount) -ne $nBefore) { $fails.Add("ambushed launch not refused: $($l1.Exit) $($l1.Text)") }
+        } finally {
+            [System.IO.File]::WriteAllBytes($fxWorker, $orig)
+            Remove-Item -LiteralPath $testFile, $appFile -Force -ErrorAction SilentlyContinue
+        }
+        return [pscustomobject]@{ Ok = ($fails.Count -eq 0); Detail = ($fails -join "`n") }
+    }
+
+    # ---------- T43 cadence, model, opt-in evaluator reuse + rotation ----------
+    Invoke-Case 'T43' 'Rig v2.2: schedule -Plan registers nothing, every=3m by default, -ReuseEvaluator only when asked; production evaluator on claude-sonnet-5-5 (workers opus); claude-orch-run -ReuseEvaluator resumes its own evaluator (prompt = tick only) and rotates at the context cap, the turn cap, a changed evaluator config, and an unreadable state (never a throw); a dry run changes no state; a run without the flag never resumes and never touches the reuse state' {
+        $fails = New-Object 'System.Collections.Generic.List[string]'
+        $sched = Join-Path $repo 'scripts\claude-orch-schedule.ps1'
+        $tn = 'agentops-selftest-never-registered'
+        $p1 = Invoke-Native $Engine @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $sched, '-Plan', '-Ops', $ops, '-TaskName', $tn)
+        $p2 = Invoke-Native $Engine @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $sched, '-Plan', '-ReuseEvaluator', '-Ops', $ops, '-TaskName', $tn)
+        if ($p1.Exit -ne 0 -or $p1.Text -notmatch 'SCHEDULE PLAN \| .*\| every=3m \|' -or $p1.Text -notmatch 'reuse_evaluator=False' -or $p1.Text -match '-ReuseEvaluator') { $fails.Add("plan default: $($p1.Text)") }
+        if ($p2.Exit -ne 0 -or $p2.Text -notmatch 'reuse_evaluator=True' -or $p2.Text -notmatch 'claude-orch-run\.ps1" -Ops "[^"]+" -ReuseEvaluator') { $fails.Add("plan reuse: $($p2.Text)") }
+        if ($null -ne (Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue)) { $fails.Add('-Plan registered a task') }
+        if ([string]$prodCfg.evaluator.model -ne 'claude-sonnet-5-5' -or [string]$prodCfg.worker.model -ne 'claude-opus-5-5') { $fails.Add("models: evaluator=$($prodCfg.evaluator.model) worker=$($prodCfg.worker.model)") }
+        # rotation: a fresh ledger makes every open idle mirror session NEEDS_EVAL; the fake evaluator answers at once
+        $rotState = Join-Path $orch 'rot-state.json'
+        $rotStatus = Join-Path $orch 'rot-status.md'
+        $sessF = Join-Path $orch 'claude-orch-runs\evaluator-session.json'
+        $runR = { param([string[]]$X) Invoke-Native $Engine (@('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $runPs, '-Ops', $ops, '-Config', $cfgPath, '-StatePath', $rotState, '-StatusOut', $rotStatus) + @($X)) }
+        $evOf = { param($R) if ($R.Text -match 'evaluator=([0-9a-f-]{36})') { $Matches[1] } else { '' } }
+        $argvOf = { param($Id) $f = Join-Path $ctl "$Id.argv.txt"; if (Test-Path -LiteralPath $f) { [System.IO.File]::ReadAllText($f) } else { '' } }
+        # its own finished session, so needs_eval > 0 does not depend on what earlier cases left open
+        $lr = Start-Session $workerBrief '' 'worker T43'
+        $sr = $lr.Sid
+        if (-not $sr) { throw "T43 launch failed: $($lr.R.Text)" }
+        $null = Complete-Session $sr 'HANDOFF: DONE (T43 fixture)'
+        $env:FAKE_CLAUDE_AUTORELEASE = 'EVAL DONE (fake evaluator)'
+        try {
+            $env:FAKE_CLAUDE_CONTEXT = '1000'
+            $r1 = & $runR @('-ReuseEvaluator', '-MaxTurns', '10'); $e1 = & $evOf $r1; $a1 = & $argvOf $e1
+            if (-not $e1 -or $r1.Text -notmatch 'needs_eval=[1-9]' -or $r1.Text -notmatch 'reuse=new runs=1/10 context=1000/160000' -or $a1 -notmatch "--session-id`n$e1" -or $a1 -match '--resume') { $fails.Add("run1 (new): $($r1.Text)") }
+            $env:FAKE_CLAUDE_CONTEXT = '170000'
+            $r2 = & $runR @('-ReuseEvaluator', '-MaxTurns', '10'); $e2 = & $evOf $r2; $a2 = & $argvOf $e2
+            if ($e2 -ne $e1 -or $r2.Text -notmatch 'reuse=resumed runs=2/10 context=170000/160000' -or $a2 -notmatch "--resume`n$e1") { $fails.Add("run2 (resume): $($r2.Text)") }
+            $trF = @(Get-ChildItem -LiteralPath $projDir -Recurse -Filter "$e1.jsonl" -ErrorAction SilentlyContinue | Select-Object -First 1)
+            $users = @()
+            if ($trF.Count) { foreach ($ln in [System.IO.File]::ReadAllLines($trF[0].FullName)) { $o = $ln | ConvertFrom-Json; if ($o.type -eq 'user') { $users += [string]$o.message.content } } }
+            if ($users.Count -ne 2 -or $users[0] -notmatch '^AgentOps Session Orchestrator tick' -or $users[1] -match 'AgentOps Session Orchestrator tick \(Claude Code mirror' -or $users[1] -notmatch '## Tick output' -or $users[1] -notmatch 'Next scheduled tick') { $fails.Add("resumed prompt is not tick-only: users=$($users.Count)") }
+            $env:FAKE_CLAUDE_CONTEXT = '1000'
+            $r3 = & $runR @('-ReuseEvaluator', '-MaxTurns', '10'); $e3 = & $evOf $r3; $a3 = & $argvOf $e3
+            if (-not $e3 -or $e3 -eq $e1 -or $r3.Text -notmatch "ORCH ROTATED \| prev=$e1 \| runs=2 \| context=170000 \| reason=context" -or $r3.Text -notmatch 'reuse=new runs=1/10' -or $a3 -notmatch "--session-id`n$e3") { $fails.Add("run3 (context cap): $($r3.Text)") }
+            $r4 = & $runR @('-ReuseEvaluator', '-MaxTurns', '2'); $e4 = & $evOf $r4
+            if ($e4 -ne $e3 -or $r4.Text -notmatch 'reuse=resumed runs=2/2') { $fails.Add("run4 (resume): $($r4.Text)") }
+            $r5 = & $runR @('-ReuseEvaluator', '-MaxTurns', '2'); $e5 = & $evOf $r5
+            if (-not $e5 -or $e5 -eq $e3 -or $r5.Text -notmatch "ORCH ROTATED \| prev=$e3 \| runs=2 \| context=1000 \| reason=turns") { $fails.Add("run5 (turn cap): $($r5.Text)") }
+            $hashOf = { if (Test-Path -LiteralPath $sessF) { (Get-FileHash -LiteralPath $sessF -Algorithm SHA256).Hash } else { 'missing' } }
+            $hashBefore = & $hashOf
+            if ($hashBefore -eq 'missing') { $fails.Add('reuse state file missing after run5') }
+            $r6 = & $runR @(); $e6 = & $evOf $r6; $a6 = & $argvOf $e6
+            $hashAfter = & $hashOf
+            if (-not $e6 -or $e6 -eq $e5 -or $a6 -match '--resume' -or $r6.Text -match 'reuse=' -or $hashAfter -ne $hashBefore) { $fails.Add("run6 (no flag): $($r6.Text)") }
+            # a dry run with a rotation due reports it and changes nothing
+            $r7 = & $runR @('-ReuseEvaluator', '-MaxTurns', '1', '-DryRun')
+            if ($r7.Text -notmatch "ORCH ROTATED \| prev=$e5 \| runs=1 .*reason=turns .*\| dry-run: state kept" -or (& $hashOf) -ne $hashBefore) { $fails.Add("run7 (dry-run): $($r7.Text)") }
+            # the evaluator config (or prompt) changed: a resumed session would keep the old instructions -> rotate
+            $cfgAlt = Join-Path $box 'cfg-alt.json'
+            $ca = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+            $ca.evaluator.timeout_minutes = 2
+            [System.IO.File]::WriteAllText($cfgAlt, ($ca | ConvertTo-Json -Depth 12), $enc)
+            $r8 = Invoke-Native $Engine @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $runPs, '-Ops', $ops, '-Config', $cfgAlt, '-StatePath', $rotState, '-StatusOut', $rotStatus, '-ReuseEvaluator', '-MaxTurns', '10')
+            $e8 = & $evOf $r8
+            if (-not $e8 -or $e8 -eq $e5 -or $r8.Text -notmatch "ORCH ROTATED \| prev=$e5 .*reason=prompt or evaluator config changed" -or $r8.Text -notmatch 'reuse=new runs=1/10') { $fails.Add("run8 (config changed): $($r8.Text)") }
+            # an unreadable state never throws (a throw would stop every later run): rotate and go on
+            [System.IO.File]::WriteAllText($sessF, ('{ "session_id": "' + $e8 + '", "runs": "x", "last_context_tokens": 5 }'), $enc)
+            $r9 = & $runR @('-ReuseEvaluator', '-MaxTurns', '10'); $e9 = & $evOf $r9
+            if (-not $e9 -or $e9 -eq $e8 -or $r9.Text -notmatch 'reason=unreadable reuse state' -or $r9.Text -notmatch 'CLAUDE ORCH RUN OK .*reuse=new runs=1/10') { $fails.Add("run9 (bad state): $($r9.Text)") }
+            $logTxt = (@(Get-ChildItem -LiteralPath (Join-Path $orch 'claude-orch-runs') -Filter '*.log' | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n")
+            if ($logTxt -notmatch 'ORCH ROTATED \| prev=') { $fails.Add('rotation not in the run log') }
+        } finally {
+            Remove-Item Env:\FAKE_CLAUDE_AUTORELEASE, Env:\FAKE_CLAUDE_CONTEXT -ErrorAction SilentlyContinue
+            $null = Invoke-Tick @('-CloseSession', $sr, '-CloseTag', 'closed-test')   # frees demo-lane-t1 for T44
+        }
+        return [pscustomobject]@{ Ok = ($fails.Count -eq 0); Detail = ($fails -join "`n") }
+    }
+
+    # ---------- T44 WAITING: turn ended without HANDOFF.md while its background lane-run is live ----------
+    Invoke-Case 'T44' 'background task (Rig v2.2): a finished turn without HANDOFF.md whose lane-run runner is live is WAITING (never NEEDS_EVAL; close / pause / hand-off refused while it waits; runner listed as left running); once the runner ends it is NEEDS_EVAL' {
+        $hand = Join-Path $ops 'lanes\demo-lane-t1\HANDOFF.md'
+        if (Test-Path -LiteralPath $hand) { throw 'precondition: lanes\demo-lane-t1 already has a HANDOFF.md' }
+        $lw = Start-Session $workerBrief '' 'worker T44'
+        $sw = $lw.Sid
+        if (-not $sw) { throw "T44 launch failed: $($lw.R.Text)" }
+        $bg = Start-LaneRun 'demo-lane-t1' $work 't44bg'
+        $null = Complete-Session $sw 'Started the full suite in the background; waiting on it before writing HANDOFF.md.'
+        $t1 = Invoke-Tick @()
+        $st1 = [System.IO.File]::ReadAllText($statusOut)
+        # while WAITING, close / pause / hand-off would drop the live run from tracking: all refused
+        $c1 = Invoke-Tick @('-CloseSession', $sw, '-CloseTag', 'closed-test')
+        $p1 = Invoke-Tick @('-MarkPaused', $sw, '-PauseReason', 'T44 pause')
+        $h1 = Invoke-Tick @('-LaunchWorker', $workerBrief, '-PreviousSessionId', $sw)
+        $refusedAll = ($c1.Exit -ne 0 -and $c1.Text -match 'is WAITING on its background run' -and $c1.Text -notmatch 'CLOSED OK') `
+            -and ($p1.Exit -ne 0 -and $p1.Text -match 'is WAITING on its background run' -and $p1.Text -notmatch 'PAUSED OK') `
+            -and ($h1.Exit -ne 0 -and $h1.Text -match 'is WAITING on its background run' -and $h1.Text -notmatch 'LAUNCHED OK')
+        if ($bg.Pid -gt 0) { Stop-TrackedPid $bg.Pid }
+        $t2 = Invoke-Tick @()
+        $null = Invoke-Tick @('-CloseSession', $sw, '-CloseTag', 'closed-test')
+        $ok = ($bg.Pid -gt 0) -and $refusedAll -and ($t1.Text -match "WAITING    $sw \| lane=demo-lane-t1 \| no HANDOFF\.md yet, background run live: lane-run t44bg $($bg.Pid)") `
+            -and ($t1.Text -notmatch "NEEDS_EVAL $sw") -and ($t1.Text -match 'waiting=[1-9]') `
+            -and ($st1 -match '## Waiting') -and ($st1 -match "PROCESSES: 0 stopped \(none\) \| [1-9]\d* left running \([^\r\n]*lane-run t44bg $($bg.Pid) \[$($sw.Substring(0, 8))\]") `
+            -and ($t2.Text -match "NEEDS_EVAL $sw") -and ($t2.Text -notmatch "WAITING    $sw")
+        return [pscustomobject]@{ Ok = $ok; Detail = "runner pid=$($bg.Pid)`n--- close/pause/handoff while WAITING:`n$($c1.Text)`n$($p1.Text)`n$($h1.Text)`n--- tick while runner live:`n$($t1.Text)`n--- status:`n$st1`n--- tick after runner ended:`n$($t2.Text)" }
     }
 
     # ---------- T18 bystander safety: Antigravity fixture + live orch-tick.ps1 unchanged ----------

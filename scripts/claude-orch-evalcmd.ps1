@@ -1,7 +1,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('tick', 'close', 'pause', 'stop', 'launch', 'gate-canon', 'gate-semantic', 'git-status', 'git-commit')]
+    [ValidateSet('tick', 'close', 'pause', 'stop', 'launch', 'gate-canon', 'gate-semantic', 'git-status', 'git-commit', 'codemap', 'ambush')]
     [string]$Action,
     [string]$Session = '',
     [ValidatePattern('^[a-z][a-z0-9-]{1,39}\z')][string]$Tag = 'closed-done',
@@ -27,7 +27,12 @@ param(
 #     (the evaluator PAUSEs; Xel launches DEPLOY by hand);
 #   - git runs only as fixed subcommands, only in the worktree a still-open mirror session of the lane was
 #     launched in (git identity recorded at launch, re-checked against STAGE.json and Antigravity's claims), with
-#     an explicit --git-dir/--work-tree; git-commit never runs while a worker or lane-run runner there is live.
+#     an explicit --git-dir/--work-tree; git-commit never runs while a worker or lane-run runner there is live;
+#   - Rig v2.2: codemap (node scripts\gen-codemap.mjs) and ambush (scripts\check-test-ambush.ps1) run with paths the
+#     wrapper derives itself: --root / -Work = the lane's STAGE.json work (a linked feature worktree, checked like a
+#     launch), --out = <Ops>\maps\<project>\CODEMAP.md (project = STAGE.json project, a plain name); never a path
+#     the evaluator passes. launch runs both first and refuses on any AMBUSH finding (pre-authorize the lines in
+#     Owned + Rule I2 OBSOLETE, re-gate, relaunch - or PAUSE).
 # Output: the wrapped command's output; exit code: the wrapped command's (2 = refused here).
 # Windows PowerShell 5.1 & pwsh 7 compatible. ASCII only.
 
@@ -114,6 +119,79 @@ function Write-NativeResult($R) {
     foreach ($l in @($R.Err)) { Write-Output $l }
 }
 
+function Resolve-StageWork([string]$LaneId) {
+    # The lane's feature worktree and project from its STAGE.json. The evaluator writes that file, so both values are
+    # checked here, because codemap writes <Ops>\maps\<project>\CODEMAP.md, the map that Antigravity and mirror
+    # workers of that project read first:
+    #  - work: the top of a LINKED git worktree (git's own answer, Resolve-CtWorkIdentity, as at launch), outside Ops;
+    #    a junction, subfolder, non-git folder or main checkout is refused;
+    #  - project: a plain name with an existing maps\<project>\env.json, whose liveCheckout is the SAME repository
+    #    (same git common dir) as work. One project's map can never be rebuilt from another repository's tree.
+    if ($LaneId -cnotmatch '^[a-z0-9][a-z0-9.-]*-claude\z') { Stop-Refused '-Lane must be a mirror lane id ending in -claude' }
+    $sj = Join-Path $Ops "lanes\$LaneId\STAGE.json"
+    $st = $null
+    try { $st = Read-CtJson $sj } catch { $st = $null }
+    if ($null -eq $st) { Stop-Refused "no readable $sj" }
+    $w = [string](Get-CtProp $st 'work' '')
+    $why = Test-CtFeatureWorktree $w $Ops
+    if ($why) { Stop-Refused $why }
+    $p = [string](Get-CtProp $st 'project' '')
+    if ($p -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z') { Stop-Refused "lane $LaneId STAGE.json project '$p' is not a plain project name (letters, digits, - and _)" }
+    $id = Resolve-CtWorkIdentity $w
+    if ($id.Why) { Stop-Refused $id.Why }
+    $why = Test-CtFeatureWorktree $id.Toplevel $Ops
+    if ($why) { Stop-Refused $why }
+    $envF = Join-Path $Ops "maps\$p\env.json"
+    $env0 = $null
+    try { $env0 = Read-CtJson $envF } catch { $env0 = $null }
+    if ($null -eq $env0) { Stop-Refused "project '$p' has no readable $envF (only a known project's map is written)" }
+    $live = [string](Get-CtProp $env0 'liveCheckout' '')
+    $lid = if ($live -and (Test-Path -LiteralPath $live -PathType Container)) { Resolve-CtWorkIdentity $live } else { $null }
+    if ($null -eq $lid -or -not $lid.CommonDir) { Stop-Refused "project '$p': liveCheckout '$live' in $envF is not a git checkout, so work cannot be tied to the project" }
+    if ((Get-CtNormPath $lid.CommonDir) -ne (Get-CtNormPath $id.CommonDir)) {
+        Stop-Refused "work '$($id.Toplevel)' is not a worktree of project '$p' (git common dir $($id.CommonDir) != liveCheckout's $($lid.CommonDir))"
+    }
+    return [pscustomobject]@{ Lane = $LaneId; Work = $id.Toplevel; Project = $p }
+}
+
+function Invoke-Codemap($St) {
+    # node <Ops>\scripts\gen-codemap.mjs --root <work> --out <Ops>\maps\<project>\CODEMAP.md
+    $out = Join-Path $Ops "maps\$($St.Project)\CODEMAP.md"
+    $node = $null
+    try { $node = Get-CtNodeExe } catch { Stop-Refused $_.Exception.Message }
+    $r = Invoke-CtNative $node @((Join-Path $PSScriptRoot 'gen-codemap.mjs'), '--root', $St.Work, '--out', $out) $Ops
+    # printed here, straight to stdout: Write-Output inside a function whose result is assigned would be captured
+    # into that result and never shown (measured)
+    Write-ToolText "--- codemap lane=$($St.Lane) root=$($St.Work) out=$out (exit $($r.Exit))" $r
+    return $r
+}
+
+function Write-ToolText([string]$Head, $R) {
+    [Console]::Out.WriteLine($Head)
+    foreach ($l in @(@($R.Out) + @($R.Err))) { if ($null -ne $l) { [Console]::Out.WriteLine([string]$l) } }
+    [Console]::Out.Flush()
+}
+
+function Invoke-Ambush($St, [string]$BriefPath) {
+    # check-test-ambush.ps1 -Work:<work> -Brief:<worker brief>: 0-token scan of READ-ONLY tests that collide with the brief
+    $r = Invoke-CtNative $ps51 @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'check-test-ambush.ps1'),
+                                 "-Work:$($St.Work)", "-Brief:$BriefPath")
+    Write-ToolText "--- ambush lane=$($St.Lane) work=$($St.Work) (exit $($r.Exit))" $r
+    $warn = @(@($r.Out) | Where-Object { $_ -match '^AMBUSH WARN\b' }).Count -gt 0
+    return [pscustomobject]@{ R = $r; Warn = $warn }
+}
+
+function Read-WorkerBriefHeader([string]$BriefPath) {
+    # The tick's own header reader on the bytes of a resolved worker brief; header lane must equal the file's lane
+    $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($BriefPath))
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    $h = Get-CtBriefHeader $text
+    if ($h.Why) { Stop-Refused $h.Why }
+    $fileLane = (Split-Path -Leaf $BriefPath) -replace '-brief\.worker\.md$', ''
+    if ($h.Lane -cne $fileLane) { Stop-Refused "brief header lane '$($h.Lane)' != file name lane '$fileLane'" }
+    return [pscustomobject]@{ H = $h; Text = $text }
+}
+
 function Invoke-Tick([string[]]$ModeArgs) {
     # every value glued to its name (-Name:value) = one argument that always binds to that name (measured: a
     # separate value starting with '-' fails to bind, a glued one binds as text)
@@ -150,13 +228,23 @@ switch ($Action) {
         $b = Resolve-Brief $Brief '-brief.worker.md'
         if ($Previous) { Assert-Id $Previous '-Previous' }
         # Early refusals with the tick's own header reader; the tick re-checks the bytes it launches
-        $text = [System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes($b))
-        if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
-        $h = Get-CtBriefHeader $text
-        if ($h.Why) { Stop-Refused $h.Why }
-        $fileLane = (Split-Path -Leaf $b) -replace '-brief\.worker\.md$', ''
-        if ($h.Lane -cne $fileLane) { Stop-Refused "brief header lane '$($h.Lane)' != file name lane '$fileLane'" }
-        if (Test-CtBriefDeploy $text $h.Kind) { Stop-Refused 'DEPLOY briefs are never auto-launched by the evaluator; PAUSE the session for Xel' }
+        $hb = Read-WorkerBriefHeader $b
+        $h = $hb.H
+        if (Test-CtBriefDeploy $hb.Text $h.Kind) { Stop-Refused 'DEPLOY briefs are never auto-launched by the evaluator; PAUSE the session for Xel' }
+        # Rig v2.2, required before every evaluator launch: fresh CODEMAP.md for the worker, and no READ-ONLY test
+        # that the brief would ambush (a worker that hits one ends its turn with 0 edits under Rule I3)
+        $st = Resolve-StageWork $h.Lane
+        # CANON's rule (STAGE.json project == the brief's maps\<project>\ENV.md), checked BEFORE the map is written:
+        # the tick re-runs CANON, but only after this refresh
+        $bpm = [regex]::Match($hb.Text, '(?m)^- \*\*Staged by:\*\*[^\r\n]*?maps\\([A-Za-z0-9._-]+)\\ENV\.md')
+        if (-not $bpm.Success -or $bpm.Groups[1].Value -cne $st.Project) {
+            Stop-Refused "STAGE.json project '$($st.Project)' != the brief's project '$(if ($bpm.Success) { $bpm.Groups[1].Value })' (Staged by line, maps\<project>\ENV.md)"
+        }
+        $cm = Invoke-Codemap $st
+        if ($cm.Exit -ne 0) { Stop-Refused "codemap refresh failed (exit $($cm.Exit)); launch needs a fresh maps\$($st.Project)\CODEMAP.md - PAUSE the session with this reason" }
+        $am = Invoke-Ambush $st $b
+        if ($am.R.Exit -ne 0) { Stop-Refused "check-test-ambush failed (exit $($am.R.Exit)); PAUSE the session with this reason" }
+        if ($am.Warn) { Stop-Refused 'AMBUSH WARN: READ-ONLY tests listed above collide with this brief. Pre-authorize exactly those files/lines in the source brief Owned (Write line) with Rule I2 OBSOLETE, re-run gate-canon / gate-semantic / ambush, then launch - or PAUSE for Xel' }
         $a = @("-LaunchWorker:$b", "-Model:$Model")
         if ($Previous) { $a += @("-PreviousSessionId:$Previous") }
         Invoke-Tick $a
@@ -169,6 +257,19 @@ switch ($Action) {
         $b = Resolve-Brief $Brief '-brief.worker.md'
         $m = if ($Mode -eq 'receipt') { '-RequireReceipt' } else { '-PreflightOnly' }
         Invoke-Gate 'check-brief-semantic.ps1' @($b, "-Ops:$Ops", $m)
+    }
+    'codemap' {
+        # refresh <Ops>\maps\<project>\CODEMAP.md from the lane's feature worktree (before staging the next lane)
+        $st = Resolve-StageWork $Lane
+        $cm = Invoke-Codemap $st
+        exit $cm.Exit
+    }
+    'ambush' {
+        $b = Resolve-Brief $Brief '-brief.worker.md'
+        $hb = Read-WorkerBriefHeader $b
+        $st = Resolve-StageWork $hb.H.Lane
+        $am = Invoke-Ambush $st $b
+        exit $am.R.Exit
     }
     'git-status' {
         $id = Resolve-LaneWork $Lane

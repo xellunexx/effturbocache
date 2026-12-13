@@ -180,6 +180,22 @@ function Get-CtGitExe {
     throw 'git.exe not found on PATH (a .cmd/.bat shim or a git.exe in the current folder is never used)'
 }
 
+function Get-CtNodeExe {
+    # node.exe from PATH, by the same rules as git.exe: a rooted .exe, never a .cmd/.bat shim (Invoke-CtNative
+    # refuses those), never one that sits in the current folder
+    if ($script:CtNodeExe) { return $script:CtNodeExe }
+    $here = @()
+    foreach ($d in @((Get-Location).ProviderPath, [Environment]::CurrentDirectory)) { if ($d) { $here += (Get-CtNormPath $d) } }
+    foreach ($c in @(Get-Command node -CommandType Application -All -ErrorAction SilentlyContinue)) {
+        $src = [string]$c.Source
+        if (-not $src -or -not [System.IO.Path]::IsPathRooted($src) -or $src -notmatch '(?i)\\node\.exe$') { continue }
+        if ($here -contains (Get-CtNormPath (Split-Path -Parent $src))) { continue }
+        $script:CtNodeExe = $src
+        return $src
+    }
+    throw 'node.exe not found on PATH (a .cmd/.bat shim or a node.exe in the current folder is never used)'
+}
+
 function Invoke-CtNative([string]$Exe, [string[]]$Argv, [string]$Cwd = '') {
     # The ONE way the mirror starts a native program with caller text in its arguments. PowerShell 5.1's '&' does
     # not escape an embedded double quote, so a quote in a worker-written message or reason split it into extra
@@ -498,7 +514,11 @@ function Get-CtBriefHeader([string]$Text) {
     # The ONE reader of a worker brief's header, for the tick and the wrapper alike (each used its own regex, and
     # a second header line or text hidden in a comment slipped between them). Why = '' when the brief has exactly
     # one header-like line and it is the strict v5 form.
-    $r = [pscustomobject]@{ Why = ''; Lane = ''; Turn = 0; Kind = ''; Line = '' }
+    # Brief v5.1: CANON prepends the static warm prefix (briefs\WORKER-PREFIX-v5.md) at byte 0 of every emitted
+    # .worker.md, so the header is found multiline ((?m)), never at byte 0. The prefix header may appear once and
+    # only as the very first line (Prefix = 'v5.1'); anywhere else, or twice, it is a re-gated worker or planted
+    # text before the header. Header lines stay strict v5: CANON v5 refuses a v4 brief anyway.
+    $r = [pscustomobject]@{ Why = ''; Lane = ''; Turn = 0; Kind = ''; Line = ''; Prefix = '' }
     if ($Text.Contains('<!--') -or $Text.Contains('-->')) {
         $r.Why = "brief contains an HTML comment ('<!--' or '-->'); a worker brief carries no hidden text (CANON strips comments, so one left here was nested or planted)"
         return $r
@@ -506,6 +526,15 @@ function Get-CtBriefHeader([string]$Text) {
     if ($Text -match '\r(?!\n)') { $r.Why = 'brief contains a lone CR (carriage return without a line feed); it hides line starts from line-based checks'; return $r }
     if ($Text -match '[\u00A0\u200B-\u200D\uFEFF\uFF03]') { $r.Why = "brief contains a no-break space, zero-width character, BOM or fullwidth '#' (look-alike header text)"; return $r }
     if ($Text -match '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0085\u2028\u2029]') { $r.Why = 'brief contains a control character or a Unicode line separator (only TAB and CRLF/LF are allowed); it hides line starts from line-based checks'; return $r }
+    $pf = [regex]::Matches($Text, '(?im)^[ \t>]*#+[ \t]*AGENTOPS[ \t]+WORKER\b')
+    if ($pf.Count -gt 1) { $r.Why = "brief has $($pf.Count) '# AGENTOPS WORKER' prefix headers; a v5.1 worker brief carries exactly one, as its first line (a worker of a worker)"; return $r }
+    if ($pf.Count -eq 1) {
+        if ($pf[0].Index -ne 0 -or $Text -notmatch '\A# AGENTOPS WORKER v5\.1 -- STATIC WARM PREFIX[ \t]*\r?\n') {
+            $r.Why = "a '# AGENTOPS WORKER' prefix header is allowed only as the first line, exactly '# AGENTOPS WORKER v5.1 -- STATIC WARM PREFIX' (CANON writes it at byte 0)"
+            return $r
+        }
+        $r.Prefix = 'v5.1'
+    }
     $n = ([regex]::Matches($Text, '(?im)^[ \t>]*#+[ \t]*BRIEF\b')).Count
     if ($n -ne 1) { $r.Why = "brief has $n header-like '# BRIEF' lines; exactly one is allowed"; return $r }
     $m = [regex]::Match($Text, '(?m)^# BRIEF v5 \| ([A-Za-z0-9][A-Za-z0-9._-]*) \| turn (\d+) \| (FIX|REVIEW|DESIGN|RESEARCH|DEPLOY)[ \t]*\r?$')
@@ -811,6 +840,29 @@ function Get-CtTranscriptLastText([string]$Path) {
     return ''
 }
 
+function Get-CtTranscriptContext([string]$Path) {
+    # Context size of a session's LAST model call = input + cache-write + cache-read tokens of the last assistant
+    # line that carries usage (the snowball the -ReuseEvaluator rotation caps). Cache-read alone reads ~0 after the
+    # 5-minute cache TTL lapses, so the sum is used. 0 = unknown (no transcript / no usage).
+    if (-not $Path) { return [long]0 }
+    $lines = (Read-CtText $Path) -split "`r?`n"
+    for ($i = $lines.Length - 1; $i -ge 0; $i--) {
+        $l = $lines[$i]
+        if ($l -notmatch '"type"\s*:\s*"assistant"' -or $l -notmatch '"usage"') { continue }
+        $o = $null
+        try { $o = $l | ConvertFrom-Json } catch { continue }
+        $u = Get-CtProp (Get-CtProp $o 'message' $null) 'usage' $null
+        if ($null -eq $u) { continue }
+        $sum = [long]0
+        foreach ($k in @('input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')) {
+            $v = [long]0
+            if ([long]::TryParse([string](Get-CtProp $u $k '0'), [ref]$v)) { $sum += $v }
+        }
+        return $sum
+    }
+    return [long]0
+}
+
 function Get-ClaudeLastMessage($Ctx, $Conv) {
     $rec = $Conv.record
     $res = $null
@@ -887,15 +939,17 @@ function Write-ClaudeLastMessageFile($Ctx, $Conv) {
     return [pscustomobject]@{ Path = $path; Message = $m }
 }
 
-function Get-ClaudeEvaluatorArgv($Ctx, [string]$SessionId) {
+function Get-ClaudeEvaluatorArgv($Ctx, [string]$SessionId, [switch]$Resume) {
     # argv for the headless evaluator (claude-orch-run.ps1). The prompt goes in on stdin, never as an argument,
     # so the variadic list options (--allowedTools / --disallowedTools / --add-dir) cannot swallow it.
+    # -Resume (claude-orch-run.ps1 -ReuseEvaluator only): continue the run's own previous evaluator session.
     $cfg = $Ctx.Config
     $e = Get-CtProp $cfg 'evaluator' $null
     $argv = New-Object 'System.Collections.Generic.List[string]'
     foreach ($a in @(Get-CtProp $cfg 'claude_prefix_args' @())) { if ($null -ne $a) { $argv.Add([string]$a) } }
-    $model = [string](Get-CtProp $e 'model' 'claude-opus-5-5')
-    foreach ($a in @('-p', '--session-id', $SessionId, '--output-format', 'json', '--model', $model, '--name', 'agentops-claude-orch-eval')) { $argv.Add($a) }
+    $model = [string](Get-CtProp $e 'model' 'claude-sonnet-5-5')
+    $sidOpt = if ($Resume) { '--resume' } else { '--session-id' }
+    foreach ($a in @('-p', $sidOpt, $SessionId, '--output-format', 'json', '--model', $model, '--name', 'agentops-claude-orch-eval')) { $argv.Add($a) }
     foreach ($a in @(Get-CtProp $e 'permission_args' @())) { if ($null -ne $a) { $argv.Add([string]$a) } }
     $budget = [double](Get-CtProp $e 'max_budget_usd' 0)
     if ($budget -gt 0) { $argv.Add('--max-budget-usd'); $argv.Add($budget.ToString([System.Globalization.CultureInfo]::InvariantCulture)) }

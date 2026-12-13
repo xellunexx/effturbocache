@@ -1,0 +1,311 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency portable verification suite for EffTurboCache.
+ * Runs cross-platform on Windows, macOS, and Linux (Node >= 18 + Python 3 sqlite3 FTS5).
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, "..");
+const CLI = path.join(ROOT, "bin", "effturbocache.mjs");
+
+function runCli(args, extraEnv = {}) {
+  return spawnSync(process.execPath, [CLI, ...args], {
+    cwd: ROOT,
+    encoding: "utf8",
+    env: { ...process.env, ...extraEnv }
+  });
+}
+
+function runMcpSession(requests, extraEnv = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, "mcp-mem"], {
+      cwd: ROOT,
+      env: { ...process.env, ...extraEnv },
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => { stdout += d; });
+    child.stderr.on("data", (d) => { stderr += d; });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) {
+        return reject(new Error(`mcp-mem exited ${code}: ${stderr}`));
+      }
+      const lines = stdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      try {
+        resolve(lines.map((l) => JSON.parse(l)));
+      } catch (e) {
+        reject(new Error(`Invalid JSON-RPC output: ${e.message}\nRAW:\n${stdout}`));
+      }
+    });
+    for (const req of requests) {
+      child.stdin.write(JSON.stringify(req) + "\n");
+    }
+    child.stdin.end();
+  });
+}
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "effturbo-test-"));
+let passed = 0;
+
+function pass(name, detail = "") {
+  passed++;
+  console.log(`[PASS] ${name}${detail ? ` (${detail})` : ""}`);
+}
+
+try {
+  // 1. doctor
+  {
+    const r = runCli(["doctor"]);
+    assert.equal(r.status, 0, `doctor exited ${r.status}: ${r.stderr}\n${r.stdout}`);
+    for (const check of ["node", "python_fts5", "codemap", "skills", "manifests"]) {
+      assert.match(r.stdout, new RegExp(`${check}\\s+PASS`), `doctor missing PASS for ${check}`);
+    }
+    pass("doctor");
+  }
+
+  // 2. codemap (including arrow functions, classes, methods, dynamic import)
+  {
+    const sampleRepo = path.join(tmpDir, "sample-app");
+    fs.mkdirSync(path.join(sampleRepo, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(sampleRepo, "src", "api.ts"),
+      [
+        "export interface InvoiceRow { id: string; }",
+        "export const fetchTax = async (rate: number) => rate * 1.2;",
+        "class LedgerStore {",
+        "  computeBalance(total: number): number {",
+        "    return total;",
+        "  }",
+        "}",
+        "app.get('/health', (_req, res) => res.end('ok'));",
+        "const lazyMod = () => import('./helper.js');"
+      ].join("\n"),
+      "utf8"
+    );
+    const outMap = path.join(tmpDir, "CODEMAP.md");
+    const r = runCli(["codemap", "--root", sampleRepo, "--out", outMap]);
+    assert.equal(r.status, 0, `codemap exited ${r.status}: ${r.stderr}`);
+    const cm = fs.readFileSync(outMap, "utf8");
+    assert.match(cm, /type:InvoiceRow@1/);
+    assert.match(cm, /fetchTax@2/);
+    assert.match(cm, /class:LedgerStore@3/);
+    assert.match(cm, /\.computeBalance@4/);
+    assert.match(cm, /GET \/health@8/);
+    assert.match(cm, /deps:\s*\.\/helper\.js/);
+
+    // Force truncation on this repository and verify explicit WARNING banner
+    const truncMap = path.join(tmpDir, "CODEMAP.trunc.md");
+    const rTrunc = spawnSync(
+      process.execPath,
+      [path.join(ROOT, "scripts", "gen-codemap.mjs"), "--root", ROOT, "--out", truncMap, "--max-bytes", "4000"],
+      { cwd: ROOT, encoding: "utf8" }
+    );
+    assert.equal(rTrunc.status, 0, rTrunc.stderr);
+    const truncTxt = fs.readFileSync(truncMap, "utf8");
+    assert.match(truncTxt, /WARNING: TRUNCATED at 4000B/);
+    pass("codemap");
+  }
+
+  // 3. init-goal + check-goal (LOCKED -> empty evidence rejected -> GOAL_MET + --verify)
+  {
+    const goalPath = path.join(tmpDir, "demo.goal.json");
+    const init = runCli(["init-goal", "--pipeline", "demo-pipe", "--outcome", "Ship safely", "--out", goalPath]);
+    assert.equal(init.status, 0, init.stderr);
+    const locked = runCli(["check-goal", goalPath]);
+    assert.equal(locked.status, 2, `expected exit 2 for locked goal, got ${locked.status}`);
+    assert.match(locked.stdout, /SHIP_LOCKED/);
+
+    const doc = JSON.parse(fs.readFileSync(goalPath, "utf8"));
+    for (const req of doc.requirements) {
+      req.status = "VERIFIED";
+      req.evidence = "";
+    }
+    fs.writeFileSync(goalPath, JSON.stringify(doc, null, 2) + "\n", "utf8");
+    const noEv = runCli(["check-goal", goalPath]);
+    assert.equal(noEv.status, 2, `expected exit 2 when VERIFIED lacks evidence: ${noEv.stdout}`);
+    assert.match(noEv.stdout, /UNVERIFIED_NO_EVIDENCE/);
+
+    for (const req of doc.requirements) {
+      req.evidence = "unit verified";
+    }
+    doc.requirements[0].verify_cmd = `"${process.execPath}" -e "process.exit(0)"`;
+    fs.writeFileSync(goalPath, JSON.stringify(doc, null, 2) + "\n", "utf8");
+
+    const met = runCli(["check-goal", goalPath, "--verify"]);
+    assert.equal(met.status, 0, `expected exit 0 for verified goal: ${met.stdout}`);
+    assert.match(met.stdout, /VERIFY PASS/);
+    assert.match(met.stdout, /GOAL_MET/);
+
+    doc.requirements[0].verify_cmd = `"${process.execPath}" -e "process.exit(1)"`;
+    fs.writeFileSync(goalPath, JSON.stringify(doc, null, 2) + "\n", "utf8");
+    const failVer = runCli(["check-goal", goalPath, "--verify"]);
+    assert.equal(failVer.status, 2, `expected exit 2 when verify_cmd fails: ${failVer.stdout}`);
+    assert.match(failVer.stdout, /VERIFY_CMD_FAIL/);
+    pass("init-goal + check-goal (--verify & evidence)");
+  }
+
+  // 4. proc-audit baseline/diff strict exit verdict + zero orphan cleanup
+  {
+    const marker = `effturbo_orphan_probe_${Date.now()}`;
+    const inv = runCli(["proc-audit"]);
+    assert.equal(inv.status, 0, inv.stderr);
+    assert.match(inv.stdout, /MODE=inventory/);
+
+    const baseFile = path.join(tmpDir, "proc-baseline.json");
+    const b = runCli(["proc-audit", "--baseline", baseFile, "--scope", marker]);
+    assert.equal(b.status, 0, b.stderr);
+    assert.match(b.stdout, /PROC-AUDIT BASELINE SAVED/);
+
+    const clean = runCli(["proc-audit", "--diff", baseFile, "--scope", marker]);
+    assert.equal(clean.status, 0, `expected exit 0 when clean: ${clean.stdout}`);
+    assert.match(clean.stdout, /PROC-AUDIT CLEAN \| new=0/);
+
+    const sleeper = spawn(process.execPath, ["-e", `setTimeout(() => {}, 20000); // ${marker}`], {
+      stdio: "ignore"
+    });
+    try {
+      const dirty = runCli(["proc-audit", "--diff", baseFile, "--scope", marker]);
+      assert.equal(dirty.status, 1, `expected exit 1 on spawned orphan, got ${dirty.status}: ${dirty.stdout}`);
+      assert.match(dirty.stdout, /PROC-AUDIT UNSAFE \| new=1/);
+    } finally {
+      try { sleeper.kill("SIGKILL"); } catch {}
+    }
+
+    // Wait briefly so OS tears down sleeper before final clean diff
+    await new Promise((r) => setTimeout(r, 200));
+    const afterClean = runCli(["proc-audit", "--diff", baseFile, "--scope", marker]);
+    assert.equal(afterClean.status, 0, `expected clean after kill: ${afterClean.stdout}`);
+    pass("proc-audit baseline/diff");
+  }
+
+  // 5. mcp-mem local-only privacy boundary (ignores cloud API keys unless explicitly opted in)
+  {
+    const memHome = path.join(tmpDir, "mem-home-det");
+    const resps = await runMcpSession(
+      [
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+        { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "rig_remember",
+            arguments: {
+              project: "demo",
+              kind: "ruling",
+              title: "Keep keys private",
+              body: "Never transmit local notes to external clouds without opt-in."
+            }
+          }
+        },
+        {
+          jsonrpc: "2.0",
+          id: 4,
+          method: "tools/call",
+          params: { name: "rig_recall", arguments: { query: "external clouds", project: "demo" } }
+        },
+        {
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: { name: "rig_consolidate", arguments: { project: "demo" } }
+        },
+        { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "rig_stats", arguments: {} } }
+      ],
+      {
+        EFFTURBO_HOME: memHome,
+        GEMINI_API_KEY: "dummy-must-not-be-used",
+        ANTHROPIC_API_KEY: "dummy-must-not-be-used",
+        EFFTURBO_DISABLE_OLLAMA: "1"
+      }
+    );
+    const byId = new Map(resps.map((r) => [r.id, r.result]));
+    assert.equal(byId.get(2).tools.length, 7);
+    const recall = JSON.parse(byId.get(4).content[0].text);
+    assert.equal(recall.memories.length, 1);
+    const cons = JSON.parse(byId.get(5).content[0].text);
+    assert.equal(cons.backend, "deterministic_zero_llm");
+    const stats = JSON.parse(byId.get(6).content[0].text);
+    assert.equal(stats.allow_external_llm, false);
+    pass("mcp-mem local-only deterministic privacy boundary");
+  }
+
+  // 6. mcp-mem real local Ollama fallback using mock HTTP server on loopback
+  {
+    const memHome2 = path.join(tmpDir, "mem-home-ollama");
+    const srv = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ response: "LOCAL_OLLAMA_DIGEST: rule verified" }));
+      });
+    });
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = srv.address().port;
+    try {
+      const resps = await runMcpSession(
+        [
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "rig_remember",
+              arguments: { project: "demo", kind: "gotcha", title: "CRLF", body: "Pin eol=lf in .gitattributes" }
+            }
+          },
+          {
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "rig_consolidate", arguments: { project: "demo" } }
+          }
+        ],
+        {
+          EFFTURBO_HOME: memHome2,
+          EFFTURBO_OLLAMA_URL: `http://127.0.0.1:${port}/api/generate`,
+          EFFTURBO_OLLAMA_MODEL: "mock-local-qwen"
+        }
+      );
+      const byId = new Map(resps.map((r) => [r.id, r.result]));
+      const cons = JSON.parse(byId.get(2).content[0].text);
+      assert.equal(cons.backend, "local_ollama:mock-local-qwen");
+      assert.match(cons.summary.body, /LOCAL_OLLAMA_DIGEST/);
+      pass("mcp-mem local Ollama fallback");
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  }
+
+  // 7. Packaging sanity (npm pack --dry-run)
+  {
+    const r = process.platform === "win32"
+      ? spawnSync("cmd.exe", ["/d", "/s", "/c", "npm pack --dry-run"], { cwd: ROOT, encoding: "utf8" })
+      : spawnSync("npm", ["pack", "--dry-run"], { cwd: ROOT, encoding: "utf8" });
+    assert.equal(r.status, 0, `npm pack --dry-run failed: ${r.stderr}`);
+    const out = `${r.stdout}\n${r.stderr}`;
+    for (const f of ["LICENSE", "README.md", "bin/effturbocache.mjs", "skills/brief-v5/SKILL.md", "mcp/rig-mem/server.py", ".claude-plugin/plugin.json"]) {
+      assert.ok(out.includes(f), `npm pack tarball missing ${f}`);
+    }
+    pass("npm pack --dry-run");
+  }
+
+  console.log(`PORTABLE TESTS PASS | ${passed}/${passed} assertions passed`);
+} finally {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}

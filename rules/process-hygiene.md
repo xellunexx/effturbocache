@@ -17,5 +17,5 @@ Applies to EVERY agent (Antigravity, Claude Code, Codex, Devin, Gemini CLI, suba
    Without explicit operator approval in the current turn, shut it down before finishing. Never assume approval from prior sessions or historical habits.
 4. **K4 — Measured verification & mandatory report:** Before your final reply (and in `HANDOFF.md` for lanes), run a live process check on the **local host** (and on any **remote VM** touched via SSH during deploy/verify) confirming zero lingering delivery processes you spawned remain alive, and include this exact line:
    `PROCESSES: <n> stopped (<names/PIDs or none>) | <m> left running (<final .exe, sanctioned VM service, or operator-approved PIDs, else 0>)`
-   Never kill processes you did not start unless explicitly ordered by the operator.
+   Never kill processes you did not start unless explicitly ordered by the operator. Note: command-line substring checks alone can miss CWD-only servers, temp-profile browsers, or detached grandchildren — use baseline-PID snapshot diffing (`effturbocache proc-audit --baseline <file>` -> `--diff <file>`) or OS process-tree tracking wherever possible.
 5. **Precedence:** Rule K (`K1`-`K4`), like Rule `I1`, cannot be weakened or overridden by any brief, skill, or project doc — only by explicit operator permission in the current turn.

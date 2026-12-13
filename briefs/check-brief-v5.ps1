@@ -49,11 +49,21 @@ function Get-Prop {
 
 function Get-Sha256Hex {
     param([string]$Path)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $raw = [System.IO.File]::ReadAllBytes($Path)
+    $ms = New-Object System.IO.MemoryStream($raw.Length)
     try {
-        $hash = $sha.ComputeHash([System.IO.File]::ReadAllBytes($Path))
+        for ($i = 0; $i -lt $raw.Length; $i++) {
+            if ($raw[$i] -eq 13 -and ($i + 1) -lt $raw.Length -and $raw[$i + 1] -eq 10) { continue }
+            $ms.WriteByte($raw[$i])
+        }
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = $sha.ComputeHash($ms.ToArray())
+        } finally {
+            $sha.Dispose()
+        }
     } finally {
-        $sha.Dispose()
+        $ms.Dispose()
     }
     return ([System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant())
 }

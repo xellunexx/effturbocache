@@ -1,38 +1,37 @@
 {
   "builtin": "schedule",
   "args": [
-    "CRON_TZ=Europe/Sofia */3 * * * *",
+    "CRON_TZ=UTC */3 * * * *",
     "--reuse-conversation",
     "agentapi",
     "new-conversation",
     "--model=gemini-4-neon-medium",
     "--",
-    "AgentOps Session Orchestrator v2.2 (3m warm-cache, auto-rotating at 160k/20t, codemap + anti-ambush) — track active AgentOps sessions, evaluate once done, and execute EXACTLY ONE of: (A) PROMPT XEL ON QUESTIONS, (B) NEXT-TURN-PROMPT PER v5.1, or (C) FINAL CLOSEOUT & SHIP-TO-VM GATE. Steps: (1) Run `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\ochak\\agentops\\scripts\\orch-tick.ps1 -AutoRotateSelf` (it prints `--- MISSION CONTROL BOARD ---` and updates `orchestrator\\status.md`). Call `update_steps` with the live pipeline items from the board so the IDE checklist updates automatically. If `needs_eval=0` (or `ORCH ROTATED`), reply cleanly with the 3-block **Mission Control Board** (`ACTION NEEDED FROM XEL`, `PIPELINE PROGRESS`, `LIVE WORKERS`) + `PROCESSES: 0 stopped (none) | 0 left running (0)`. (2) For each `NEEDS_EVAL` session, read ONLY `<LANE>\\HANDOFF.md`, `<LANE>\\QUESTIONS.md`, `<LANE>\\ANSWERS.md` (if present), `<T1>\\ANSWERS.md` (if present — ALWAYS enforce operator rulings & franchise/brand authority!), and the last assistant line of `transcript.jsonl`. First: if `<LANE>\\HANDOFF.md` is missing AND last message says waiting on a background task, leave it running and finish this tick. Otherwise execute: (A) **PENDING QUESTIONS / BLOCKED:** If `QUESTIONS.md` has an unanswered blocking `B` row or `BLOCKED`, run `orch-tick.ps1 -MarkPaused <id> -PauseReason \"<1-line>\"` and prompt Xel prominently at the TOP of your reply with exact 1-letter options and recommended default. (B) **NEXT-TURN-PROMPT PER v5.1:** If current slice is `DONE` (or `PARTIAL`) and a next slice exists in `DESIGN-*.md` + `<T1>\\ANSWERS.md`: commit ONLY staged owned files on the feature worktree (`*-wt\\*` or `wt-*`, NEVER live checkout or `.devin/`) so `<BASE>` advances (`dirty=0`); refresh `<OPS>\\maps\\<project>\\CODEMAP.md` via `node C:\\Users\\ochak\\agentops\\scripts\\gen-codemap.mjs --root \"<WORK>\" --out \"<OPS>\\maps\\<project>\\CODEMAP.md\"`; bundle adjacent small slices into cohesive 10-20m turns whenever safe; create `<OPS>\\lanes\\<next-lane>\\STAGE.md` + `STAGE.json`; author `<OPS>\\briefs\\<next-lane>-brief.md` from `DELEGATION-BRIEF-v5.template.md` (referencing `CODEMAP.md`, `SHELL-ps51.md`, Rule J7/J8 3-tier test funnel, Rule K, `<T1>\\ANSWERS.md`); run `check-brief-v5.ps1` (`CANON OK` -> v5.1 warm-prefix `.worker.md`), `check-brief-semantic.ps1` (`SEMANTIC OK`), AND `check-test-ambush.ps1 -Work \"<WORK>\" -Brief \"<worker.md>\"` (if any read-only test ambush is flagged, pre-authorize those exact lines in `Owned` + Rule I2 `OBSOLETE` before launching!); launch via `orch-tick.ps1 -LaunchWorker \"<worker.md>\" -ProjectId \"<projectId>\" -PreviousSessionId \"<oldId>\" -Model gemini-4-neon-medium` (`gemini-4-neon-high` for DESIGN/REVIEW). (C) **ALL SLICES DONE -> SHIP GATE:** Commit final slice on worktree, verify 0 failures (for web/UI repos run `ui-smoke.mjs` if applicable), and prompt Xel with `READY TO SHIP` (commit SHA, merge->`main`, push `HEAD==origin/main`, worktree cleanup, and `maps\\<project>\\ENV.md` deploy + health check) asking for explicit `SHIP` (`Deploy allowed: yes`). Once authorized for that SHA, read and follow `C:\\Users\\ochak\\agentops\\skills\\ship-and-verify\\SKILL.md` (either execute via gated v5 `DEPLOY` closeout turn or run the sanctioned 6-step ship pipeline directly) and archive via `orch-tick.ps1 -CloseSession <id> -CloseTag closed-shipped`. (3) Never edit product code directly, never bypass `DEPLOY` authorization, and always end with Rule K `PROCESSES: <n> stopped (...) | 0 left running (0)`."
+    "AgentOps Session Orchestrator (3m warm-cache, auto-rotating at 160k/20t, codemap + anti-ambush) — track active AgentOps sessions, evaluate once done, and execute EXACTLY ONE of: (A) PROMPT <OPERATOR> ON QUESTIONS, (B) NEXT-TURN-PROMPT PER v5.1, or (C) FINAL CLOSEOUT & SHIP-TO-VM GATE. Steps: (1) Run `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <OPS_ROOT>\\scripts\\orch-tick.ps1 -AutoRotateSelf` (it prints `--- MISSION CONTROL BOARD ---` and updates `orchestrator\\status.md`). Call `update_steps` with the live pipeline items from the board so the IDE checklist updates automatically. If `needs_eval=0` (or `ORCH ROTATED`), reply cleanly with the 3-block **Mission Control Board** (`ACTION NEEDED`, `PIPELINE PROGRESS`, `LIVE WORKERS`) + `PROCESSES: 0 stopped (none) | 0 left running (0)`. (2) For each `NEEDS_EVAL` session, read ONLY `<LANE>\\HANDOFF.md`, `<LANE>\\QUESTIONS.md`, `<LANE>\\ANSWERS.md` (if present), `<T1>\\ANSWERS.md` (if present), and the last assistant line of `transcript.jsonl`. First: if `<LANE>\\HANDOFF.md` is missing AND last message says waiting on a background task, leave it running and finish this tick. Otherwise execute: (A) **PENDING QUESTIONS / BLOCKED:** If `QUESTIONS.md` has an unanswered blocking `B` row or `BLOCKED`, run `orch-tick.ps1 -MarkPaused <id> -PauseReason \"<1-line>\"` and prompt <OPERATOR> prominently at the TOP of your reply with exact 1-letter options and recommended default. (B) **NEXT-TURN-PROMPT PER v5.1:** If current slice is `DONE` (or `PARTIAL`) and a next slice exists in `DESIGN-*.md` + `<T1>\\ANSWERS.md`: commit ONLY staged owned files on the feature worktree (`*-wt\\*` or `wt-*`, NEVER live checkout) so `<BASE>` advances (`dirty=0`); refresh `<OPS>\\maps\\<project>\\CODEMAP.md` via `node <OPS_ROOT>\\scripts\\gen-codemap.mjs --root \"<WORK>\" --out \"<OPS>\\maps\\<project>\\CODEMAP.md\"`; bundle adjacent small slices into cohesive 10-20m turns whenever safe; create `<OPS>\\lanes\\<next-lane>\\STAGE.md` + `STAGE.json`; author `<OPS>\\briefs\\<next-lane>-brief.md` from `DELEGATION-BRIEF-v5.template.md` (referencing `CODEMAP.md`, `SHELL-ps51.md`, Rule J7/J8 3-tier test funnel, Rule K, `<T1>\\ANSWERS.md`); run `check-brief-v5.ps1` (`CANON OK` -> v5.1 warm-prefix `.worker.md`), `check-brief-semantic.ps1` (`SEMANTIC OK`), AND `check-test-ambush.ps1 -Work \"<WORK>\" -Brief \"<worker.md>\"` (if any read-only test ambush is flagged, pre-authorize those exact lines in `Owned` + Rule I2 `OBSOLETE` before launching!); launch via `orch-tick.ps1 -LaunchWorker \"<worker.md>\" -ProjectId \"<projectId>\" -PreviousSessionId \"<oldId>\" -Model gemini-4-neon-medium` (`gemini-4-neon-high` for DESIGN/REVIEW). (C) **ALL SLICES DONE -> SHIP GATE:** Commit final slice on worktree, verify 0 failures (for web/UI repos run `ui-smoke.mjs` if applicable), and prompt <OPERATOR> with `READY TO SHIP` (commit SHA, merge->`main`, push `HEAD==origin/main`, worktree cleanup, and `maps\\<project>\\ENV.md` deploy + health check) asking for explicit `SHIP` (`Deploy allowed: yes`). Once authorized for that SHA, read and follow `<OPS_ROOT>\\skills\\ship-and-verify\\SKILL.md` and archive via `orch-tick.ps1 -CloseSession <id> -CloseTag closed-shipped`. (3) Never edit product code directly, never bypass `DEPLOY` authorization, and always end with Rule K `PROCESSES: <n> stopped (...) | 0 left running (0)`."
   ],
   "restart_policy": "always",
-  "display_name": "AgentOps Session Orchestrator",
-  "description": "Every 3 minutes (Europe/Sofia, guaranteed warm-cached on gemini-4-neon-medium with auto-rotation at 160k/20t), auto-refreshes CODEMAP.md, runs pre-flight anti-ambush checks, launches v5.1 warm-prefix slices, and gates full commit/merge/push/VM-deploy closeout.",
+  "display_name": "AgentOps Session Orchestrator (Template)",
+  "description": "Portable template: every 3 minutes, auto-refreshes CODEMAP.md, runs pre-flight anti-ambush checks, launches v5.1 warm-prefix slices, and gates commit/merge/push/deploy closeout. Replace <OPS_ROOT>, <WORKSPACE_ROOT>, <BRAIN_ROOT>, and <OPERATOR> before registering.",
   "agent_permissions": {
     "workspace_uris": [
-      "file:///C:/Users/ochak/agentops"
+      "file:///<OPS_ROOT>"
     ],
     "access_grants": [
-      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\ochak\\agentops\\scripts\\orch-tick.ps1)",
-      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\ochak\\agentops\\briefs\\check-brief-v5.ps1)",
-      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\ochak\\agentops\\briefs\\check-brief-semantic.ps1)",
-      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\ochak\\agentops\\scripts\\check-test-ambush.ps1)",
-      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Users\\ochak\\agentops\\scripts\\lane-procs.ps1)",
-      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\path\\to\\project\\deploy-to-vm.ps1)",
-      "command(C:\\Users\\ochak\\AppData\\Local\\Author Software\\nvm\\installs\\v22.23.3\\node.exe C:\\Users\\ochak\\agentops\\scripts\\gen-codemap.mjs)",
-      "command(node C:\\Users\\ochak\\agentops\\scripts\\gen-codemap.mjs)",
+      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <OPS_ROOT>\\scripts\\orch-tick.ps1)",
+      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <OPS_ROOT>\\briefs\\check-brief-v5.ps1)",
+      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <OPS_ROOT>\\briefs\\check-brief-semantic.ps1)",
+      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <OPS_ROOT>\\scripts\\check-test-ambush.ps1)",
+      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <OPS_ROOT>\\scripts\\lane-procs.ps1)",
+      "command(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <WORKSPACE_ROOT>\\deploy-to-vm.ps1)",
+      "command(node <OPS_ROOT>\\scripts\\gen-codemap.mjs)",
       "command(git -C)",
-      "read_file(C:\\Users\\ochak\\agentops)",
-      "read_file(C:\\Users\\ochak\\.gemini\\antigravity\\brain)",
-      "read_file(C:\\lab)",
-      "write_file(C:\\Users\\ochak\\agentops\\orchestrator)",
-      "write_file(C:\\Users\\ochak\\agentops\\briefs)",
-      "write_file(C:\\Users\\ochak\\agentops\\lanes)",
-      "write_file(C:\\Users\\ochak\\agentops\\maps)"
+      "read_file(<OPS_ROOT>)",
+      "read_file(<BRAIN_ROOT>)",
+      "read_file(<WORKSPACE_ROOT>)",
+      "write_file(<OPS_ROOT>\\orchestrator)",
+      "write_file(<OPS_ROOT>\\briefs)",
+      "write_file(<OPS_ROOT>\\lanes)",
+      "write_file(<OPS_ROOT>\\maps)"
     ]
   }
 }

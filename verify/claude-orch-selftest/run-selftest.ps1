@@ -327,7 +327,7 @@ try {
     Copy-Item -Path (Join-Path $fxOps '*') -Destination $ops -Recurse -Force
     # the sandbox project's live checkout is the sandbox repo (wrapper codemap/ambush tie work to it by git common dir)
     $envDemo = Join-Path $ops 'maps\demo\env.json'
-    [System.IO.File]::WriteAllText($envDemo, ([System.IO.File]::ReadAllText($envDemo) -replace '"liveCheckout":\s*"[^"]*"', ('"liveCheckout": ' + (ConvertTo-Json $repoMain))), $enc)
+    [System.IO.File]::WriteAllText($envDemo, (([System.IO.File]::ReadAllText($envDemo) -replace '"liveCheckout":\s*"[^"]*"', ('"liveCheckout": ' + (ConvertTo-Json $repoMain))).Replace("`r`n", "`n")), $enc)
     # ...and is re-staged like a real profile change: every STAGE.json records the new env.json sha (CANON's drift check)
     $envSha = (Get-FileHash -LiteralPath $envDemo -Algorithm SHA256).Hash.ToLowerInvariant()
     foreach ($sjf in @(Get-ChildItem -LiteralPath (Join-Path $ops 'lanes') -Recurse -Filter 'STAGE.json' -ErrorAction SilentlyContinue)) {
@@ -571,7 +571,7 @@ try {
     Add-Result 'T15' ($doneC -and ($t.Text -match "NEEDS_EVAL $sidC") -and ($lastTxt -match 'source: transcript') -and ($lastTxt -match 'HANDOFF: PARTIAL \(from transcript\)')) 'result JSON without "result": last message recovered from the transcript' ($t.Text + "`n" + $lastTxt)
 
     $o = Invoke-Run $cfgPath @('-DryRun')
-    Add-Result 'T16' (($o.Exit -eq 0) -and ($o.Text -match 'CLAUDE ORCH RUN DRYRUN \| needs_eval=1') -and ($o.Text -match '-p --session-id [0-9a-f-]{36} --output-format json --model claude-sonnet-5-5') -and ($o.Text -match '--permission-mode dontAsk') -and ($o.Text -match '--max-budget-usd 3') -and ($o.Text -match '"Bash\(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:/Users/ochak/agentops/scripts/claude-orch-evalcmd\.ps1 \*\)"') -and ($o.Text -match '--disallowedTools(\s+(?!--)\S+)*\s+Edit\(lanes/\*-claude/out/\*\*\)(\s|$)') -and ($o.Text -notmatch 'git -C') -and ($o.Text -notmatch '--add-dir')) 'claude-orch-run -DryRun (production evaluator section): dontAsk, budget, wrapper-only allow rule, out\ deny rule, no git -C, no --add-dir' $o.Text
+    Add-Result 'T16' (($o.Exit -eq 0) -and ($o.Text -match 'CLAUDE ORCH RUN DRYRUN \| needs_eval=1') -and ($o.Text -match '-p --session-id [0-9a-f-]{36} --output-format json --model claude-sonnet-5-5') -and ($o.Text -match '--permission-mode dontAsk') -and ($o.Text -match '--max-budget-usd 3') -and ($o.Text -match '"Bash\(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/claude-orch-evalcmd\.ps1 \*\)"') -and ($o.Text -match '--disallowedTools(\s+(?!--)\S+)*\s+Edit\(lanes/\*-claude/out/\*\*\)(\s|$)') -and ($o.Text -notmatch 'git -C') -and ($o.Text -notmatch '--add-dir')) 'claude-orch-run -DryRun (production evaluator section): dontAsk, budget, wrapper-only allow rule, out\ deny rule, no git -C, no --add-dir' $o.Text
 
     # ---------- T26 evaluator timeout: killed through the safe taskkill helper, measured ----------
     $o = Invoke-Run $cfgFast @()

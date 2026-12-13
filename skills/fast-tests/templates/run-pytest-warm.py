@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""AgentOps Rule J7/J8 Reusable 3-Tier Warm-Cache & Impacted Pytest Runner (zero extra deps).
+"""AgentOps Rule J7/J8 Reusable 3-Tier Warm-Cache & Impacted Pytest Runner.
+
+Zero extra dependencies for the runner itself; uses optional pytest-xdist (-n auto) when installed
+and automatically falls back to sequential pytest execution otherwise.
 
 Modes:
   --impacted               Tier 1: AST-graph reverse-import selection over git-changed files (<1-5s).
   (default)                Tier 1 warm: SHA-256 closure cache in %TEMP% skipping unchanged passing test files.
-  --full | TURBO_NO_CACHE=1 Tier 2 Closing: run 100% of test files fresh in parallel (-n auto --dist loadfile).
+  --full | TURBO_NO_CACHE=1 Tier 2 Closing: run 100% of test files fresh (parallel with xdist if installed).
 """
 import ast
 import hashlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -30,24 +34,25 @@ def sha_file(p: Path, memo: dict) -> str:
     return memo[k]
 
 
-def build_module_index(root: Path) -> dict:
-    idx = {}
+def build_module_index(root: Path) -> dict[str, set[Path]]:
+    idx: dict[str, set[Path]] = {}
     for p in root.rglob("*.py"):
         parts = set(p.parts)
         if parts & {".venv", "venv", "__pycache__", ".git", "node_modules", "build", "dist"}:
             continue
+        resolved = p.resolve()
         rel = p.relative_to(root).with_suffix("")
         mod = ".".join(rel.parts)
         if mod.endswith(".__init__"):
             mod = mod[:-9]
-        idx[mod] = p.resolve()
+        idx.setdefault(mod, set()).add(resolved)
         if len(rel.parts) > 1:
-            idx[rel.parts[-1]] = idx.get(rel.parts[-1], p.resolve())
+            idx.setdefault(rel.parts[-1], set()).add(resolved)
     return idx
 
 
-def direct_imports(py_file: Path, mod_index: dict) -> set:
-    deps = set()
+def direct_imports(py_file: Path, mod_index: dict[str, set[Path]]) -> set[Path]:
+    deps: set[Path] = set()
     try:
         tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
     except SyntaxError:
@@ -63,7 +68,7 @@ def direct_imports(py_file: Path, mod_index: dict) -> set:
             for i in range(len(parts), 0, -1):
                 cand = ".".join(parts[:i])
                 if cand in mod_index:
-                    deps.add(mod_index[cand])
+                    deps.update(mod_index[cand])
                     break
     return deps
 
@@ -84,8 +89,8 @@ def closure(entry: Path, mod_index: dict, direct_memo: dict) -> list:
     return sorted(visited, key=norm)
 
 
-def git_changed(root: Path) -> set:
-    changed = set()
+def git_changed(root: Path) -> tuple[bool, set[str]]:
+    changed: set[str] = set()
     try:
         out = subprocess.check_output(["git", "status", "--porcelain"], cwd=str(root), text=True)
         for line in out.splitlines():
@@ -95,9 +100,9 @@ def git_changed(root: Path) -> set:
             p = (root / rel).resolve()
             if p.is_file():
                 changed.add(norm(p))
+        return True, changed
     except Exception:
-        pass
-    return changed
+        return False, set()
 
 
 def main() -> int:
@@ -130,8 +135,12 @@ def main() -> int:
 
     mod_index = build_module_index(root)
     sha_memo, direct_memo = {}, {}
-    changed_set = git_changed(root) if impacted else set()
-    hub_touched = impacted and any(Path(c).name in HUB_FILES for c in changed_set)
+    if impacted:
+        git_ok, changed_set = git_changed(root)
+    else:
+        git_ok, changed_set = True, set()
+    fallback_full = impacted and not git_ok
+    hub_touched = impacted and git_ok and any(Path(c).name in HUB_FILES for c in changed_set)
 
     to_run = []
     current_hashes = {}
@@ -145,8 +154,8 @@ def main() -> int:
         ch = h.hexdigest()[:24]
         current_hashes[rel] = ch
 
-        if impacted and not hub_touched:
-            if not any(norm(d) in changed_set for d in deps):
+        if impacted:
+            if not fallback_full and not hub_touched and not any(norm(d) in changed_set for d in deps):
                 skipped += 1
                 continue
         elif not force_full and prev_cache.get(rel) == ch:
@@ -158,15 +167,17 @@ def main() -> int:
     rc = 0
     if to_run:
         workers = os.environ.get("PYTEST_WORKERS", "auto")
+        has_xdist = importlib.util.find_spec("xdist") is not None
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
-        if len(to_run) > 1:
+        if len(to_run) > 1 and has_xdist and workers not in ("0", "1", "off"):
             cmd += ["-n", workers, "--dist", "loadfile"]
         cmd += extra + to_run
+    if rc == 0 and to_run:
         rc = subprocess.call(cmd, cwd=str(root))
     if rc == 0 and not impacted:
         cache_path.write_text(json.dumps(current_hashes, indent=2), encoding="utf-8")
 
-    mode = "full" if force_full else ("impacted-hub" if hub_touched else ("impacted" if impacted else "warm"))
+    mode = "full" if force_full else ("impacted-git-fallback" if fallback_full else ("impacted-hub" if hub_touched else ("impacted" if impacted else "warm")))
     print(f"PYTEST-WARM: mode={mode} ran={len(to_run)} skipped={skipped} total={len(test_files)} wall={time.perf_counter()-t0:.2f}s")
     return rc
 

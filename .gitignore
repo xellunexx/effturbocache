@@ -1,5 +1,6 @@
 # Ephemeral artifacts, test outputs, caches, and private state
 out/
+verify/*/out/
 tmp/
 logs/
 *.worker.md

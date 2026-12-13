@@ -1,12 +1,19 @@
 {
   "name": "effturbocache",
   "version": "1.0.0",
-  "description": "AgentOps control plane harness: warm-cache v5.1 briefs, TurboKit 3-tier test funnel, 0-token codemap, Opera Conductor GOAL.json gate, Rule K process hygiene & portable FTS5 MCP memory.",
+  "description": "Portable AI agent utility layer (CLI, regex codemap, GOAL.json ship-lock, local-only-by-default FTS5 MCP, SKILL.md pack) + Windows PowerShell 5.1 orchestration & warm-cache brief rig.",
   "type": "module",
   "bin": {
     "effturbocache": "./bin/effturbocache.mjs"
   },
+  "scripts": {
+    "test": "node scripts/test-portable.mjs",
+    "bench": "node scripts/bench-smoke.mjs",
+    "doctor": "node bin/effturbocache.mjs doctor"
+  },
   "files": [
+    "LICENSE",
+    "README.md",
     "bin/",
     "skills/",
     "scripts/gen-codemap.mjs",

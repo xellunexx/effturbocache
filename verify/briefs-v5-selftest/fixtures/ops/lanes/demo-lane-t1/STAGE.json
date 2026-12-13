@@ -21,14 +21,14 @@
                     "test/helpers.mjs"
                 ],
     "env":  {
-                "md":  "C:\\Users\\ochak\\agentops\\verify\\briefs-v5-selftest\\fixtures\\ops\\maps\\demo\\ENV.md",
-                "json":  "C:\\Users\\ochak\\agentops\\verify\\briefs-v5-selftest\\fixtures\\ops\\maps\\demo\\env.json",
+                "md":  "D:\\synthetic\\ops\\maps\\demo\\ENV.md",
+                "json":  "D:\\synthetic\\ops\\maps\\demo\\env.json",
                 "env_version":  3,
                 "env_sha256":  "b089add70d5456d994de396023e55a7e2077dc7e642c0102c6fccfb19cd8d546",
                 "envjson_sha256":  "2fb394afae3396e328c667c63d74f68e42a9b8a59bd19ef7fc4305df01f9075b"
             },
     "machine":  {
-                    "path":  "C:\\Users\\ochak\\agentops\\verify\\briefs-v5-selftest\\fixtures\\ops\\machine\\MACHINE.json",
+                    "path":  "D:\\synthetic\\ops\\machine\\MACHINE.json",
                     "fingerprint":  "5f1e0b9a2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7",
                     "measured_at":  "2026-12-07 05:55"
                 },
@@ -71,14 +71,14 @@
                      "reused":  false
                  },
     "s0":  {
-               "path":  "C:\\Users\\ochak\\agentops\\verify\\briefs-v5-selftest\\fixtures\\ops\\lanes\\demo-lane-t1\\out\\S0.txt",
+               "path":  "D:\\synthetic\\ops\\lanes\\demo-lane-t1\\out\\S0.txt",
                "lines":  1,
                "expectedForeign":  [
                                        ".devin/"
                                    ]
            },
-    "home":  "C:\\Users\\ochak\\agentops\\verify\\briefs-v5-selftest\\fixtures\\ops\\lanes\\demo-lane-t1\\out\\home",
-    "psModuleAnalysisCachePath":  "C:\\Users\\ochak\\agentops\\verify\\briefs-v5-selftest\\fixtures\\ops\\lanes\\demo-lane-t1\\out\\psmodcache\\ModuleAnalysisCache",
+    "home":  "D:\\synthetic\\ops\\lanes\\demo-lane-t1\\out\\home",
+    "psModuleAnalysisCachePath":  "D:\\synthetic\\ops\\lanes\\demo-lane-t1\\out\\psmodcache\\ModuleAnalysisCache",
     "stage_md_sha256":  "5baa14880cefb2bf682fdb9809286834aa37f005afee574eb5eea4af50ed20de",
     "steps":  [
                   {

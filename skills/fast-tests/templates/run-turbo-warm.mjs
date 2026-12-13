@@ -84,22 +84,34 @@ function getChangedAbsSet() {
       const abs = path.resolve(repoRoot, rel);
       if (fs.existsSync(abs) && fs.statSync(abs).isFile()) changed.add(normAbs(abs));
     }
-  } catch {}
-  return changed;
+    return { ok: true, changed };
+  } catch {
+    return { ok: false, changed: new Set() };
+  }
 }
 
-const allFiles = fs.readdirSync(testDir)
-  .filter((f) => f.endsWith('.test.mjs') || f.endsWith('.test.js'))
-  .sort()
-  .map((f) => path.join(testDir, f));
+function findTestFiles(dir, acc = []) {
+  const skip = new Set(['node_modules', '.git', 'dist', 'build', '.venv', 'venv']);
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (skip.has(ent.name)) continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) findTestFiles(full, acc);
+    else if (ent.isFile() && /\.(test|spec)\.(mjs|js)$/.test(ent.name)) acc.push(full);
+  }
+  return acc;
+}
+
+const allFiles = findTestFiles(testDir).sort();
 
 let prevCache = {};
 if (!forceFull && fs.existsSync(cachePath)) {
   try { prevCache = JSON.parse(fs.readFileSync(cachePath, 'utf8')); } catch { prevCache = {}; }
 }
 
-const changedSet = impactedOnly ? getChangedAbsSet() : new Set();
-const hubTouched = impactedOnly && Array.from(changedSet).some((p) => HUB_BASENAMES.has(path.basename(p)));
+const gitRes = impactedOnly ? getChangedAbsSet() : { ok: true, changed: new Set() };
+const changedSet = gitRes.changed;
+const fallbackFull = impactedOnly && !gitRes.ok;
+const hubTouched = impactedOnly && gitRes.ok && Array.from(changedSet).some((p) => HUB_BASENAMES.has(path.basename(p)));
 
 const toRunParallel = [];
 const toRunTail = [];
@@ -112,11 +124,13 @@ for (const abs of allFiles) {
   const ch = closureHash(abs, depsArr);
   currentHashes[rel] = ch;
 
-  if (impactedOnly && !hubTouched) {
-    const hits = depsArr.some((d) => changedSet.has(normAbs(d)));
-    if (!hits) {
-      skipped++;
-      continue;
+  if (impactedOnly) {
+    if (!fallbackFull && !hubTouched) {
+      const hits = depsArr.some((d) => changedSet.has(normAbs(d)));
+      if (!hits) {
+        skipped++;
+        continue;
+      }
     }
   } else if (!forceFull && prevCache[rel] === ch) {
     skipped++;
@@ -158,7 +172,7 @@ const exitCode = c1 !== 0 ? c1 : c2;
 if (exitCode === 0 && !impactedOnly) {
   fs.writeFileSync(cachePath, JSON.stringify(currentHashes, null, 2));
 }
-const mode = forceFull ? 'full' : (impactedOnly ? (hubTouched ? 'impacted-hub' : 'impacted') : 'warm');
+const mode = forceFull ? 'full' : (impactedOnly ? (fallbackFull ? 'impacted-git-fallback' : (hubTouched ? 'impacted-hub' : 'impacted')) : 'warm');
 const wall = ((performance.now() - t0) / 1000).toFixed(2);
 console.log(`TURBO-WARM: mode=${mode} ran=${toRunParallel.length + toRunTail.length} skipped=${skipped} total=${allFiles.length} wall=${wall}s`);
 process.exit(exitCode);

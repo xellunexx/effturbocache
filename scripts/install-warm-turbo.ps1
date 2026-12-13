@@ -2,17 +2,20 @@
 .SYNOPSIS
     Idempotent installer wiring AgentOps Rule J7/J8 Warm-Cache & Impacted Test Runner + CODEMAP.md into any Node or Python repo.
 .EXAMPLE
-    powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\Users\ochak\agentops\scripts\install-warm-turbo.ps1" -Repo "C:\lab\infraerp\infraerp" -Project "infraerp" -Kind node
+    powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ".\scripts\install-warm-turbo.ps1" -Repo "C:\path\to\repo" -Project "myapp" -Kind node
 #>
 param(
     [Parameter(Mandatory)][string]$Repo,
     [Parameter(Mandatory)][string]$Project,
     [ValidateSet('node','python')][string]$Kind = 'node',
-    [string]$Ops = 'C:\Users\ochak\agentops'
+    [string]$Ops = '',
+    [string]$NodeExe = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if (-not $Ops) { $Ops = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path }
 
 if (-not (Test-Path -LiteralPath $Repo -PathType Container)) { throw "Repo not found: $Repo" }
 $repoFull = (Resolve-Path -LiteralPath $Repo).Path
@@ -32,7 +35,7 @@ if ($Kind -eq 'node') {
     Write-Output "INSTALLED PYTHON WARM RUNNER: $dest"
 }
 
-$node = 'C:\Users\ochak\AppData\Local\Author Software\nvm\installs\v22.23.3\node.exe'
+$node = if ($NodeExe) { $NodeExe } else { (Get-Command node -ErrorAction Stop).Source }
 $mapOut = Join-Path $Ops "maps\$Project\CODEMAP.md"
 & $node (Join-Path $Ops 'scripts\gen-codemap.mjs') --root $repoFull --out $mapOut
 if ($LASTEXITCODE -ne 0) { throw "gen-codemap.mjs failed" }

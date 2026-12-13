@@ -1,8 +1,11 @@
 {
   "consolidation": {
-    "primary_model": "gemini-4-hydrogen-low",
-    "fallback_model": "claude-sonnet-5-5-low",
+    "allow_external_llm": false,
     "local_ollama_fallback": true,
+    "ollama_url": "http://127.0.0.1:11434/api/generate",
+    "ollama_model": "qwen3.5:4b",
+    "primary_model": "gemini-2.5-flash",
+    "fallback_model": "claude-haiku-4-5",
     "deterministic_fallback": true
   }
 }

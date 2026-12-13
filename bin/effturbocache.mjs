@@ -21,8 +21,9 @@ Usage:
   effturbocache codemap [--root <dir>] [--out <file>]     Generate 0-token @line CODEMAP.md
   effturbocache init-goal --pipeline <slug> --outcome "<text>" [--out <file>]
                                                           Scaffold agentops-goal/1 GOAL.json
-  effturbocache check-goal <path>                         Evaluate GOAL.json SHIP_LOCK (0=GOAL_MET, 2=LOCKED)
-  effturbocache proc-audit                                Audit lingering dev servers, runtimes, tunnels & browsers
+  effturbocache check-goal <path> [--verify]              Evaluate GOAL.json SHIP_LOCK (0=GOAL_MET, 2=LOCKED; --verify runs verify_cmd)
+  effturbocache proc-audit [--baseline <file> | --diff <file>] [--scope <substr>]
+                                                          Snapshot or verify zero newly orphaned runtimes/servers
   effturbocache mcp-mem                                   Run portable SQLite FTS5 memory MCP server on stdio
   effturbocache doctor                                    Verify Node, Python FTS5, skills, codemap & plugin manifests
 `);
@@ -128,10 +129,11 @@ function cmdInitGoal(argv) {
 }
 
 function cmdCheckGoal(argv) {
-  const { pos } = parseFlags(argv);
+  const { pos, flags } = parseFlags(argv);
+  const runVerify = Boolean(flags.verify);
   const target = pos[0];
   if (!target) {
-    console.error("Usage: effturbocache check-goal <path-to-goal.json>");
+    console.error("Usage: effturbocache check-goal <path-to-goal.json> [--verify]");
     process.exit(2);
   }
   const full = path.resolve(target);
@@ -152,7 +154,29 @@ function cmdCheckGoal(argv) {
   const openItems = [];
   for (const r of data.requirements) {
     const st = String(r.status || "PENDING").toUpperCase();
-    if (st === "VERIFIED" || st === "WAIVED_BY_OPERATOR" || st === "WAIVED_BY_XEL") {
+    const hasEvidence = String(r.evidence || "").trim().length > 0;
+    const verifyCmd = String(r.verify_cmd || "").trim();
+
+    if (runVerify && verifyCmd) {
+      const vr = spawnSync(verifyCmd, { shell: true, cwd: path.dirname(full), encoding: "utf8" });
+      if (vr.status === 0) {
+        console.log(`[VERIFY PASS] ${r.id}: ${verifyCmd}`);
+      } else {
+        console.log(`[VERIFY FAIL exit=${vr.status ?? 1}] ${r.id}: ${verifyCmd}`);
+        failed++;
+        openItems.push(`${r.id}(VERIFY_CMD_FAIL)`);
+        continue;
+      }
+    }
+
+    if (st === "VERIFIED") {
+      if (hasEvidence) {
+        verified++;
+      } else {
+        failed++;
+        openItems.push(`${r.id}(UNVERIFIED_NO_EVIDENCE)`);
+      }
+    } else if (st === "WAIVED_BY_OPERATOR") {
       verified++;
     } else if (st === "FAILED_VERIFY") {
       failed++;
@@ -171,25 +195,81 @@ function cmdCheckGoal(argv) {
   process.exit(locked ? 2 : 0);
 }
 
-function cmdProcAudit() {
-  const isWin = process.platform === "win32";
-  if (isWin) {
-    const ps = `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^(node|python|pythonw|cloudflared|uvicorn|vite|chromium|msedge|chrome|cargo|java)\\.exe$' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine | Format-Table -AutoSize`;
+function listCandidateProcesses() {
+  if (process.platform === "win32") {
+    const ps = `$self = $PID; $caller = ${process.pid}; $rx = '^(node|python|pythonw|cloudflared|uvicorn|vite|chromium|msedge|chrome|cargo|java)\\.exe$'; @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $self -and $_.ProcessId -ne $caller -and $_.ParentProcessId -ne $self -and $_.Name -match $rx } | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; name = [string]$_.Name; cmd = [string]$_.CommandLine } }) | ConvertTo-Json -Compress`;
     const res = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8" });
-    if (res.stdout) process.stdout.write(res.stdout);
-    if (res.stderr && res.status !== 0) process.stderr.write(res.stderr);
-    console.log("Rule K reminder: shut down any temporary delivery processes you spawned before finishing.");
-    process.exit(res.status ?? 0);
-  } else {
-    const res = spawnSync("ps", ["-eo", "pid,ppid,comm,args"], { encoding: "utf8" });
-    const lines = (res.stdout || "").split("\n");
-    const header = lines[0] || "PID PPID COMM ARGS";
-    const hits = lines.slice(1).filter((l) => /\b(node|python|python3|uvicorn|vite|cloudflared|chromium|chrome)\b/.test(l) && !l.includes("effturbocache proc-audit"));
-    console.log(header);
-    for (const h of hits) console.log(h);
-    console.log(`ACTIVE_MATCHES=${hits.length} (verify none are your own orphan helpers per Rule K)`);
+    if (res.status !== 0) {
+      throw new Error((res.stderr || res.stdout || "powershell process query failed").trim());
+    }
+    const raw = (res.stdout || "").trim();
+    if (!raw || raw === "null") return [];
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    return list.filter((p) => p.pid !== process.pid && !(p.cmd && p.cmd.includes("effturbocache.mjs") && p.cmd.includes("proc-audit")));
+  }
+  const res = spawnSync("ps", ["-eo", "pid=,ppid=,comm=,args="], { encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error((res.stderr || res.stdout || "ps query failed").trim());
+  }
+  const rx = /\b(node|python|python3|uvicorn|vite|cloudflared|chromium|chrome|cargo|java)\b/;
+  const out = [];
+  for (const line of (res.stdout || "").split("\n")) {
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    const name = m[3];
+    const cmd = m[4] || name;
+    if (pid === process.pid || ppid === process.pid) continue;
+    if (cmd.includes("effturbocache.mjs") && cmd.includes("proc-audit")) continue;
+    if (!rx.test(name) && !rx.test(cmd)) continue;
+    out.push({ pid, ppid, name, cmd });
+  }
+  return out;
+}
+
+function cmdProcAudit(argv = []) {
+  const { flags } = parseFlags(argv);
+  const scope = flags.scope ? String(flags.scope).toLowerCase() : "";
+  let procs = listCandidateProcesses();
+  if (scope) {
+    procs = procs.filter((p) => (p.cmd || "").toLowerCase().includes(scope) || (p.name || "").toLowerCase().includes(scope));
+  }
+  if (flags.baseline) {
+    const outPath = path.resolve(String(flags.baseline));
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    const payload = {
+      schema: "effturbocache-proc-baseline/1",
+      captured_utc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+      platform: process.platform,
+      scope: scope || null,
+      pids: procs.map((p) => p.pid)
+    };
+    fs.writeFileSync(outPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+    console.log(`PROC-AUDIT BASELINE SAVED | path=${outPath} | count=${procs.length}`);
     process.exit(0);
   }
+  if (flags.diff) {
+    const basePath = path.resolve(String(flags.diff));
+    const base = JSON.parse(fs.readFileSync(basePath, "utf8"));
+    const known = new Set(Array.isArray(base.pids) ? base.pids.map(Number) : []);
+    const spawned = procs.filter((p) => !known.has(p.pid));
+    if (spawned.length === 0) {
+      console.log(`PROC-AUDIT CLEAN | new=0 | baseline=${known.size}`);
+      process.exit(0);
+    }
+    for (const p of spawned) {
+      console.log(`ORPHAN pid=${p.pid} ppid=${p.ppid} name=${p.name} cmd=${(p.cmd || "").slice(0, 160)}`);
+    }
+    console.log(`PROC-AUDIT UNSAFE | new=${spawned.length} | baseline=${known.size}`);
+    process.exit(1);
+  }
+  for (const p of procs) {
+    console.log(`${String(p.pid).padEnd(8)} ${String(p.ppid).padEnd(8)} ${String(p.name).padEnd(18)} ${(p.cmd || "").slice(0, 120)}`);
+  }
+  console.log(`ACTIVE_MATCHES=${procs.length} | MODE=inventory (informational; pass --baseline <file> then --diff <file> for a strict exit-code verdict)`);
+  process.exit(0);
 }
 
 function cmdMcpMem() {
@@ -263,7 +343,7 @@ if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
 if (sub === "codemap") cmdCodemap(rest);
 else if (sub === "init-goal") cmdInitGoal(rest);
 else if (sub === "check-goal") cmdCheckGoal(rest);
-else if (sub === "proc-audit") cmdProcAudit();
+else if (sub === "proc-audit") cmdProcAudit(rest);
 else if (sub === "mcp-mem") cmdMcpMem();
 else if (sub === "doctor") cmdDoctor();
 else {

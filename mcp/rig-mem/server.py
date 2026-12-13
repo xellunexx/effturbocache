@@ -302,55 +302,86 @@ def _deterministic_summary(project: str, rows: list[sqlite3.Row]) -> str:
     return "\n".join(lines)
 
 
-def _try_low_llm_consolidation(cfg: dict[str, Any], project: str, prompt: str) -> tuple[str | None, str]:
+def _try_low_llm_consolidation(
+    cfg: dict[str, Any], project: str, prompt: str, allow_external: bool = False
+) -> tuple[str | None, str]:
     cons = cfg.get("consolidation", {})
-    primary = str(cons.get("primary_model", "gemini-4-hydrogen-low"))
-    fallback = str(cons.get("fallback_model", "claude-sonnet-5-5-low"))
+    primary = str(cons.get("primary_model", "gemini-2.5-flash"))
+    fallback = str(cons.get("fallback_model", "claude-haiku-4-5"))
+    external_allowed = bool(
+        allow_external
+        or cons.get("allow_external_llm", False)
+        or os.environ.get("EFFTURBO_ALLOW_EXTERNAL_LLM", "").strip() == "1"
+    )
 
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip()
-    if gemini_key:
+    if external_allowed:
+        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip()
+        if gemini_key:
+            try:
+                api_model = primary if "gemini" in primary else "gemini-2.5-flash"
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{api_model}:generateContent"
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    if txt:
+                        return txt, f"primary:{primary}"
+            except Exception:
+                pass
+
+        anth_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        if anth_key:
+            try:
+                url = "https://api.anthropic.com/v1/messages"
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(
+                        {
+                            "model": fallback,
+                            "max_tokens": 500,
+                            "messages": [{"role": "user", "content": prompt}],
+                        }
+                    ).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-api-key": anth_key,
+                        "anthropic-version": "2023-06-01",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    txt = "".join(b.get("text", "") for b in data.get("content", [])).strip()
+                    if txt:
+                        return txt, f"fallback:{fallback}"
+            except Exception:
+                pass
+
+    use_ollama = bool(cons.get("local_ollama_fallback", True)) and os.environ.get("EFFTURBO_DISABLE_OLLAMA", "").strip() != "1"
+    if use_ollama:
+        ollama_url = os.environ.get("EFFTURBO_OLLAMA_URL", "").strip() or str(
+            cons.get("ollama_url", "http://127.0.0.1:11434/api/generate")
+        )
+        ollama_model = os.environ.get("EFFTURBO_OLLAMA_MODEL", "").strip() or str(
+            cons.get("ollama_model", "qwen3.5:4b")
+        )
         try:
-            api_model = primary if "gemini" in primary else "gemini-2.5-flash"
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{api_model}:generateContent?key={gemini_key}"
             req = urllib.request.Request(
-                url,
-                data=json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8"),
+                ollama_url,
+                data=json.dumps({"model": ollama_model, "prompt": prompt, "stream": False}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with urllib.request.urlopen(req, timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                txt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                txt = str(data.get("response", "")).strip()
                 if txt:
-                    return txt, f"primary:{primary}"
-        except Exception:
-            pass
-
-    anth_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    if anth_key:
-        try:
-            url = "https://api.anthropic.com/v1/messages"
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(
-                    {
-                        "model": fallback,
-                        "max_tokens": 500,
-                        "messages": [{"role": "user", "content": prompt}],
-                    }
-                ).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "x-api-key": anth_key,
-                    "anthropic-version": "2023-06-01",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                txt = "".join(b.get("text", "") for b in data.get("content", [])).strip()
-                if txt:
-                    return txt, f"fallback:{fallback}"
+                    return txt, f"local_ollama:{ollama_model}"
         except Exception:
             pass
 
@@ -360,6 +391,7 @@ def _try_low_llm_consolidation(cfg: dict[str, Any], project: str, prompt: str) -
 def tool_consolidate(con: sqlite3.Connection, cfg: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     project = str(args.get("project", "")).strip().lower() or "global"
     limit = max(1, min(int(args.get("limit", 30)), 100))
+    allow_external = bool(args.get("allow_external_llm", False))
     rows = con.execute(
         "SELECT * FROM memories WHERE active = 1 AND project = ? AND kind <> 'summary' ORDER BY updated_at DESC LIMIT ?",
         (project, limit),
@@ -368,7 +400,7 @@ def tool_consolidate(con: sqlite3.Connection, cfg: dict[str, Any], args: dict[st
         return {"status": "empty", "project": project, "count": 0}
     raw_lines = "\n".join(f"[{r['kind']}] {r['title']}: {r['body']}" for r in rows)
     prompt = f"Summarize into concise durable engineering bullets for {project} (preserve all SHAs, URLs, paths, rule codes):\n{raw_lines}"
-    summary_text, backend = _try_low_llm_consolidation(cfg, project, prompt)
+    summary_text, backend = _try_low_llm_consolidation(cfg, project, prompt, allow_external=allow_external)
     if not summary_text:
         summary_text = _deterministic_summary(project, rows)
     saved = tool_remember(
@@ -400,6 +432,7 @@ def tool_stats(con: sqlite3.Connection, cfg: dict[str, Any], db_path: Path) -> d
         "by_kind": by_kind,
         "db_path": str(db_path),
         "db_bytes": db_path.stat().st_size if db_path.is_file() else 0,
+        "allow_external_llm": bool(cfg.get("consolidation", {}).get("allow_external_llm", False)),
         "consolidation": cfg.get("consolidation", {}),
     }
 
@@ -480,12 +513,17 @@ TOOLS_SCHEMA = [
     },
     {
         "name": "rig_consolidate",
-        "description": "Compact project memories into a summary digest (optional low-tier LLM -> deterministic zero-LLM fallback).",
+        "description": "Compact project memories into a summary digest (local-only by default: local Ollama fallback or deterministic zero-LLM summary; external cloud APIs require explicit allow_external_llm opt-in).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "project": {"type": "string"},
                 "limit": {"type": "integer", "default": 30},
+                "allow_external_llm": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicit opt-in to send memories to external LLM APIs (default false: local Ollama or offline deterministic summary only).",
+                },
             },
             "required": ["project"],
         },

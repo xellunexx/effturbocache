@@ -1,0 +1,54 @@
+{
+  "schema": "agentops-claude-mirror/1",
+  "decisions": "D1=A Task Scheduler every 5 min | D2=A workers: --permission-mode auto --permission-prompts none | D3=A claude-opus-5-5 | D4=yes real smoke (Xel, 2026-12-13). Evaluator tightened to dontAsk + one wrapper after the adversarial review (S1-S5).",
+  "claude_exe": "C:\\Users\\ochak\\.local\\bin\\claude.exe",
+  "claude_prefix_args": [],
+  "projects_dir": "",
+  "antigravity_state": "C:\\Users\\ochak\\agentops\\orchestrator\\state.json",
+  "require_worktree": true,
+  "max_concurrent": 2,
+  "tick_timeout_minutes": 5,
+  "interactive_quiet_minutes": 10,
+  "model_aliases": {
+    "pro": "claude-opus-5-5",
+    "opus": "claude-opus-5-5"
+  },
+  "worker": {
+    "model": "claude-opus-5-5",
+    "permission_args": ["--permission-mode", "auto", "--permission-prompts", "none"],
+    "max_budget_usd": 0,
+    "extra_args": [],
+    "env": null
+  },
+  "evaluator": {
+    "model": "claude-opus-5-5",
+    "permission_args": ["--permission-mode", "dontAsk"],
+    "max_budget_usd": 3,
+    "timeout_minutes": 40,
+    "prompt_file": "orchestrator\\claude-orch-prompt.md",
+    "add_dirs": [],
+    "allowed_tools": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Edit(lanes/*-claude/**)",
+      "Edit(briefs/*-claude-brief.md)",
+      "Bash(powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:/Users/ochak/agentops/scripts/claude-orch-evalcmd.ps1 *)"
+    ],
+    "allowed_tools_note": "dontAsk = everything not listed here is denied (the allow list IS the boundary). The evaluator runs exactly one program: scripts/claude-orch-evalcmd.ps1, a fixed surface whose paths are derived from its own location and whose every argument is validated ([CmdletBinding()] rejects -Config/-Ops/-StatePath/-EmitWorkerPath/-ReceiptPath). Measured 2026-12-13 on claude 2.1.337: PowerShell() allow rules never pre-approve a script run or a nested powershell, Bash() rules with forward-slash paths do, chaining a non-read-only command after an allowed one is denied. Edit(path) rules also govern the Write tool; paths are relative to the evaluator cwd (= Ops). Mirror lane ids end in -claude.",
+    "disallowed_tools": [
+      "Bash(git *)",
+      "PowerShell",
+      "Bash(*setup-defender-exclusions*)",
+      "Edit(scripts/**)",
+      "Edit(orchestrator/**)",
+      "Edit(briefs/*.ps1)",
+      "Edit(briefs/*.worker.md)",
+      "Edit(briefs/*-gemini-brief.md)",
+      "Edit(lanes/*-gemini/**)",
+      "Edit(lanes/*-claude/out/**)",
+      "WebFetch",
+      "WebSearch"
+    ]
+  }
+}

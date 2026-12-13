@@ -1,0 +1,14 @@
+# Ephemeral artifacts, test outputs, caches, and private state
+out/
+tmp/
+logs/
+*.worker.md
+.turbo-cache.json
+*.tsbuildinfo
+__pycache__/
+*.pyc
+orchestrator/state.json
+orchestrator/status.md
+.env
+*.pem
+*.key

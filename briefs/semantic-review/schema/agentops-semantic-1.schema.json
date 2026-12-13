@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentOps Semantic Verification Receipt v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "lane",
+    "brief_file",
+    "brief_sha256",
+    "canon_verdict",
+    "semantic_verdict",
+    "reviewer",
+    "reviewed_at",
+    "checks",
+    "findings"
+  ],
+  "properties": {
+    "schema": { "const": "agentops-semantic/1" },
+    "lane": { "type": "string", "minLength": 1 },
+    "brief_file": { "type": "string", "minLength": 1 },
+    "brief_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "stage_sha8": { "type": ["string", "null"], "pattern": "^[0-9a-f]{8}$" },
+    "canon_verdict": { "const": "CANON_OK" },
+    "semantic_verdict": {
+      "enum": [
+        "SEMANTIC_PASS",
+        "SEMANTIC_CONDITIONAL",
+        "SEMANTIC_BLOCK",
+        "SEMANTIC_REVIEW_REQUIRED"
+      ]
+    },
+    "reviewer": {
+      "type": "object",
+      "required": ["type", "model", "review_profile"],
+      "properties": {
+        "type": { "enum": ["AI_ASSISTED", "HUMAN", "HYBRID"] },
+        "model": { "type": "string", "minLength": 1 },
+        "review_profile": { "enum": ["FIX", "REVIEW", "DESIGN", "RESEARCH", "DEPLOY"] }
+      }
+    },
+    "reviewed_at": { "type": "string", "minLength": 10 },
+    "checks": {
+      "type": "object",
+      "required": ["objective", "scope", "assumptions", "evidence", "testability", "safety_and_reversibility"],
+      "properties": {
+        "objective": { "enum": ["PASS", "FAIL", "NA"] },
+        "scope": { "enum": ["PASS", "FAIL", "NA"] },
+        "assumptions": { "enum": ["PASS", "FAIL", "NA"] },
+        "evidence": { "enum": ["PASS", "FAIL", "NA"] },
+        "testability": { "enum": ["PASS", "FAIL", "NA"] },
+        "safety_and_reversibility": { "enum": ["PASS", "FAIL", "NA"] }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "severity", "category", "location", "finding", "required_action", "owner", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "severity": { "enum": ["BLOCKER", "MAJOR", "MINOR", "INFO"] },
+          "category": { "type": "string" },
+          "location": { "type": "string" },
+          "finding": { "type": "string" },
+          "evidence": { "type": "array", "items": { "type": "string" } },
+          "required_action": { "type": "string" },
+          "owner": { "enum": ["AUTHOR", "XEL", "WORKER"] },
+          "status": { "enum": ["OPEN", "RESOLVED", "WAIVED"] }
+        }
+      }
+    },
+    "approved_conditions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["finding_id", "approved_by", "approved_at", "note"],
+        "properties": {
+          "finding_id": { "type": "string" },
+          "approved_by": { "type": "string", "minLength": 1 },
+          "approved_at": { "type": "string", "minLength": 10 },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "required_human_review": { "type": "array", "items": { "type": "string" } },
+    "limitations": { "type": "array", "items": { "type": "string" } }
+  }
+}

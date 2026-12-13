@@ -1,0 +1,13 @@
+{
+  "schema": "agentops-machine/1",
+  "measured_at": "2026-12-07 05:55",
+  "fingerprint": { "sha256": "5f1e0b9a2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7", "parts": { "note": "SYNTHETIC FIXTURE" } },
+  "tools": {},
+  "node_installs": [ { "dir": "D:\\synthetic\\nvm\\installs\\v22.0.0", "version": "v22.0.0" } ],
+  "traps": {},
+  "agents": {
+    "claude": { "names": ["Claude", "Claude Code"], "shell": "Git Bash + PowerShell 7 tool", "shell_id": "gitbash", "measured": "2026-12-07", "source": "synthetic", "notes": "" },
+    "devin":  { "names": ["Devin", "Devin CLI"], "shell": "cmd.exe or Git Bash (varies per session)", "shell_id": "gitbash", "measured": "2026-12-07", "source": "synthetic", "notes": "" },
+    "gemini": { "names": ["Gemini", "Antigravity"], "shell": "Windows PowerShell 5.1", "shell_id": "ps51", "measured": "2026-12-07", "source": "synthetic", "notes": "" }
+  }
+}

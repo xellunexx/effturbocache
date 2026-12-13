@@ -208,49 +208,75 @@ No hype — here is an objective engineering scorecard of what shines and what s
 
 ---
 
-## 9. Easy Packaging Blueprint (Zero-Rewrite Path)
+## 9. Multi-Agent Skill Pack & Cross-Platform CLI (Built-In)
 
-To ship this harness as a 1-click installable **Agent Skill Pack** (for **Claude Code**, **Cursor**, **Codex**, **Gemini CLI**, **Agensi.io**, or **npm**) without rewriting the underlying logic:
+This repository is now **directly installable** across **Claude Code**, **Vercel `skills.sh`**, **Cursor**, **Codex**, **Gemini CLI**, **Antigravity**, and **Agensi.io** via standard `skills/*/SKILL.md` modules, `.claude-plugin/` manifests, a zero-dependency Node CLI (`bin/effturbocache.mjs`), and a portable SQLite FTS5 memory MCP (`mcp/rig-mem/server.py`, storing state in `${EFFTURBO_HOME:-~/.effturbocache}/rig.sqlite3`).
 
-### Recommended Bundle Structure (`effturbocache-skill/`)
-```text
-effturbocache-skill/
-+-- SKILL.md                  # Universal agent instructions (v5.1 brief flow, 3-tier funnel, Rule K)
-+-- bin/
-|   +-- etc-cli.mjs           # Zero-dep Node CLI: `codemap`, `init-goal`, `proc-audit`, `doctor`
-+-- templates/
-|   +-- brief-v5.md           # Portable brief template (uses `${WORK}` / `${LANES}` vars)
-|   +-- goal.schema.json      # Opera Conductor `agentops-goal/1` schema
-|   +-- process-hygiene.md    # Rule K (cross-platform: pgrep/pkill on POSIX + CIM on Windows)
-+-- mcp/
-|   +-- rig-mem.py            # Portable SQLite FTS5 cross-session memory MCP (~120 LOC stdlib)
-+-- profiles/
-    +-- claude-code.json      # Pre-wired hooks + context-mode + rig-mem setup snippet
-    +-- cursor-codex.md       # Drop-in rules setup
-```
-
-### Practical Packaging Strategy (3 Steps, ~Half a Day)
-1. **Unify Entrypoint via `bin/etc-cli.mjs`:** Wrap existing `scripts/gen-codemap.mjs`, cross-platform `turbokit` wrappers (`run-turbo-warm.mjs`, `run-pytest-warm.py`), and `GOAL.json` validator behind one OS-agnostic Node CLI (`npx effturbocache init`), keeping PowerShell scripts under `adapters/win-ps51/`.
-2. **Parameterize Paths:** Replace any hardcoded user roots with `${EFFTURBO_HOME:-~/.effturbocache}` and `${PWD}` so it runs identically on macOS, Linux, and Windows.
-3. **Open-Core Tiering (Optional for Marketplaces):**
-   - **Free / OSS (`GitHub`):** Methodology docs, `SKILL.md` lite, `gen-codemap.mjs`, and Rule K hygiene rules.
-   - **Turnkey Pro Pack (`Agensi.io` / Gumroad):** Pre-wired multi-agent installers (`Claude Code` + `Cursor` + `Codex`), Opera Conductor v3.0 loop, `rig-mem` FTS5 MCP, anti-ambush linter, and curated preset `GOAL.json` + brief templates.
+### Included Skills (`6` Standard `SKILL.md` Modules)
+| Skill | Scope |
+|---|---|
+| `skills/brief-v5/SKILL.md` | Warm-cache Delegation Briefs v5.1, `STAGE.json`, Rule 0 distillation, anti-ambush gate |
+| `skills/fast-tests/SKILL.md` | TurboKit `J1–J8`, 3-tier test funnel (`run-turbo-warm.mjs`, `run-pytest-warm.py`) |
+| `skills/codemap/SKILL.md` | Zero-dep `@line` symbol/route/table indexer (`gen-codemap.mjs`, ~20 ms, `0` tokens) |
+| `skills/opera-conductor/SKILL.md` | `GOAL.json` Libretto, per-REQ gate, mechanical `SHIP_LOCK`, stall recovery & rotation |
+| `skills/process-hygiene/SKILL.md` | Canonical Rule K (`K1–K4`) zero-orphan shutdown (local + remote SSH/VM) |
+| `skills/ship-and-verify/SKILL.md` | 6-step Ship Gate, merge/push, parity verification & clean worktree removal |
 
 ---
 
-## 10. Directory Layout & Quick Start
+## 10. Install, Directory Layout & Quick Start
+
+### 1-Command Install
+
+**Claude Code (Plugin + 6 Skills + `effturbocache-mem` FTS5 MCP):**
+```bash
+claude plugin marketplace add xellunexx/effturbocache
+claude plugin install effturbocache@effturbocache
+```
+
+**Vercel `skills.sh` (Claude Code / Cursor / Codex / Antigravity / 20+ agents):**
+```bash
+npx skills add xellunexx/effturbocache
+```
+
+**Portable CLI & MCP Smoke Check (Windows / macOS / Linux, Node >= 18):**
+```bash
+git clone https://github.com/xellunexx/effturbocache.git
+cd effturbocache
+node bin/effturbocache.mjs doctor
+node bin/effturbocache.mjs codemap --root . --out ./CODEMAP.md
+node bin/effturbocache.mjs check-goal examples/example-goal.json
+node bin/effturbocache.mjs proc-audit
+```
+
+**Manual MCP Registration (Cursor / Gemini CLI / Antigravity `mcp_config.json`):**
+```json
+{
+  "mcpServers": {
+    "effturbocache-mem": {
+      "command": "node",
+      "args": ["/absolute/path/to/effturbocache/bin/effturbocache.mjs", "mcp-mem"]
+    }
+  }
+}
+```
+
+### Directory Layout
 
 | Folder | Contents |
 |---|---|
+| `.claude-plugin/` & `.mcp.json` | Native plugin & MCP manifests (`marketplace.json`, `plugin.json`) |
+| `bin/effturbocache.mjs` | Zero-dep cross-platform CLI (`doctor`, `codemap`, `init-goal`, `check-goal`, `proc-audit`, `mcp-mem`) |
+| `skills/` | 6 modular `SKILL.md` packs (`brief-v5`, `codemap`, `fast-tests`, `opera-conductor`, `process-hygiene`, `ship-and-verify`) |
+| `mcp/rig-mem/` | Portable pure-stdlib Python SQLite FTS5 memory MCP (`server.py`, `config.json`) |
 | `briefs/` | `DELEGATION-BRIEF-v5.template.md`, `LANE-RULES-v2.md`, `WORKER-PREFIX-v5.md`, `SHELL-*.md`, `check-brief-v5.ps1`, `check-brief-semantic.ps1`, `semantic-review/` |
 | `scripts/` | `orch-tick.ps1`, `lane-*.ps1`, `check-fast-tests.ps1`, `check-test-ambush.ps1`, `gen-codemap.mjs`, `ui-smoke.mjs`, `rig-scorecard.ps1`, `install-warm-turbo.ps1`, `rule-copies-check.ps1`, `claude-orch-*.ps1` |
 | `orchestrator/` | `sidecar.json`, `goals/SCHEMA.md`, `CLAUDE-MIRROR.md`, `claude-orch-prompt.md`, `claude-mirror.json` |
 | `rules/` | Canonical `process-hygiene.md` (Rule K — Local + Remote VM / SSH) |
-| `skills/` | `fast-tests/` (`SKILL.md`, `run-turbo-warm.mjs`, `run-pytest-warm.py`), `ship-and-verify/SKILL.md` |
 | `examples/` | Fully scrubbed [`example-brief-v5.md`](examples/example-brief-v5.md) & [`example-goal.json`](examples/example-goal.json) |
 | `verify/` | `briefs-v5-selftest/` (`22/22` cases) and `claude-orch-selftest/` (`32/32` cases) |
 
-### Quick Start (Windows PowerShell 5.1)
+### Full Windows PowerShell 5.1 Rig Quick Start
 
 ```powershell
 # 1. Generate a zero-dep codemap (~20-150ms)
@@ -265,6 +291,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\check-test-ambush.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-warm-turbo.ps1 -Repo "C:\path\to\repo" -Project "myapp" -Kind node
 
 # 4. Run full selftests (22/22 brief compiler + 32/32 Claude Code mirror)
-powershell -NoProfile -ExecutionPolicy Bypass -File .\verify\briefs-v5-selftest\run-selftest.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\verify\claude-orch-selftest\run-selftest.ps1
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\verify\briefs-v5-selftest\run-selftest.ps1
+powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\verify\claude-orch-selftest\run-selftest.ps1
 ```

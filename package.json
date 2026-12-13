@@ -1,0 +1,41 @@
+{
+  "name": "effturbocache",
+  "version": "1.0.0",
+  "description": "AgentOps control plane harness: warm-cache v5.1 briefs, TurboKit 3-tier test funnel, 0-token codemap, Opera Conductor GOAL.json gate, Rule K process hygiene & portable FTS5 MCP memory.",
+  "type": "module",
+  "bin": {
+    "effturbocache": "./bin/effturbocache.mjs"
+  },
+  "files": [
+    "bin/",
+    "skills/",
+    "scripts/gen-codemap.mjs",
+    "mcp/rig-mem/",
+    "briefs/",
+    "rules/",
+    "orchestrator/goals/SCHEMA.md",
+    "examples/",
+    ".claude-plugin/",
+    ".mcp.json"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "ai-agents",
+    "claude-code",
+    "claude-code-plugin",
+    "agent-skills",
+    "mcp",
+    "codemap",
+    "prompt-caching",
+    "test-runner",
+    "sqlite-fts5",
+    "process-hygiene"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xellunexx/effturbocache.git"
+  },
+  "license": "MIT"
+}

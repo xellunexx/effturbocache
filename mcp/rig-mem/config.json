@@ -1,0 +1,8 @@
+{
+  "consolidation": {
+    "primary_model": "gemini-4-hydrogen-low",
+    "fallback_model": "claude-sonnet-5-5-low",
+    "local_ollama_fallback": true,
+    "deterministic_fallback": true
+  }
+}

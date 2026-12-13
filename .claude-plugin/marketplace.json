@@ -1,0 +1,34 @@
+{
+  "name": "effturbocache",
+  "description": "AgentOps control plane: v5.1 warm-cache briefs, TurboKit 3-tier test funnel, 0-token @line codemaps, Opera Conductor GOAL.json gate, Rule K zero-orphan process hygiene & local SQLite FTS5 memory MCP.",
+  "owner": {
+    "name": "effturbocache"
+  },
+  "plugins": [
+    {
+      "name": "effturbocache",
+      "description": "Warm-cache v5.1 briefs, TurboKit 3-tier test funnel, 0-token codemapper, Opera Conductor GOAL.json ship-lock, Rule K zero-orphan hygiene & local SQLite FTS5 MCP.",
+      "author": {
+        "name": "effturbocache",
+        "url": "https://github.com/xellunexx/effturbocache"
+      },
+      "source": "./",
+      "version": "1.0.0",
+      "keywords": [
+        "claude-code",
+        "codex",
+        "cursor",
+        "gemini-cli",
+        "agent-skills",
+        "mcp",
+        "codemap",
+        "prompt-caching",
+        "fast-tests",
+        "process-hygiene"
+      ]
+    }
+  ],
+  "metadata": {
+    "version": "1.0.0"
+  }
+}

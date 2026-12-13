@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "effturbocache-mem": {
+      "command": "node",
+      "args": [
+        "./bin/effturbocache.mjs",
+        "mcp-mem"
+      ]
+    }
+  }
+}

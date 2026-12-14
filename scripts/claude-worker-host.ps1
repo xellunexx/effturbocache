@@ -32,7 +32,19 @@ try {
         -RedirectStandardError ([string]$s.stderr) -NoNewWindow -PassThru
     $null = $proc.Handle   # PS 5.1: holding the handle keeps ExitCode readable after exit (measured: empty without it)
     $jobNote = 'job=kill-on-close'
-    try { $null = New-CtKillOnCloseJob $proc } catch { $jobNote = 'job=FAILED ' + $_.Exception.Message }
+    try {
+        $null = New-CtKillOnCloseJob $proc
+    } catch {
+        $jobErr = $_.Exception.Message
+        $killOk = $false
+        for ($a = 0; $a -lt 2; $a++) {
+            if ($proc.HasExited) { $killOk = $true; break }
+            $null = Invoke-CtTaskkill $proc.Id
+            if ($proc.WaitForExit(5000)) { $killOk = $true; break }
+        }
+        $killState = if ($killOk -or $proc.HasExited) { 'child_killed=true' } else { 'child_killed=FALSE_STILL_ALIVE' }
+        throw "fail-closed: kill-on-close job failed ($jobErr); $killState; launch aborted"
+    }
     Write-CtJson (Join-Path $sessDir 'worker.json') ([ordered]@{ pid = $proc.Id; start_ticks = (Get-CtStartTicks $proc.Id); note = $jobNote })
     $proc.WaitForExit()
     Write-CtText $exitFile ("exit=" + $proc.ExitCode + "`r`n")

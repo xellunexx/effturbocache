@@ -366,8 +366,10 @@ function New-CtKillOnCloseJob([System.Diagnostics.Process]$Proc) {
     # Puts $Proc (and every child it starts from now on) in a job that the OS kills as soon as the last handle
     # closes, i.e. when the calling PowerShell process ends for ANY reason (crash, taskkill, window closed,
     # Task Scheduler stop). The handle is never closed explicitly; process exit closes it.
-    # Not covered: grandchildren started before the assignment (microseconds) and processes created through
-    # WMI (Win32_Process.Create, e.g. lane-run.ps1 runners and mirror workers launched by an evaluator).
+    # Fail-closed contract: callers MUST terminate $Proc and abort launch if this throws.
+    if ($env:AGENTOPS_FAULT_JOB_FAIL -eq '1') {
+        throw [System.InvalidOperationException]::new('fault-injected: kill-on-close job creation refused')
+    }
     Initialize-CtJobType
     $job = [AgentOpsCtJob]::NewKillOnClose()
     [AgentOpsCtJob]::Assign($job, $Proc.Handle)

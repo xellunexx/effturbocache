@@ -55,7 +55,20 @@ function Start-JobbedChild([string]$Exe, [string]$ArgLine, [string]$Cwd, [string
     if ($In) { $p['RedirectStandardInput'] = $In }
     $proc = Start-Process @p
     $null = $proc.Handle   # PS 5.1: keeps ExitCode readable after exit
-    try { $null = New-CtKillOnCloseJob $proc } catch { Write-RunLog ("WARN kill-on-close job failed for pid $($proc.Id): " + $_.Exception.Message) }
+    try {
+        $null = New-CtKillOnCloseJob $proc
+    } catch {
+        $jobErr = $_.Exception.Message
+        $killOk = $false
+        for ($a = 0; $a -lt 2; $a++) {
+            if ($proc.HasExited) { $killOk = $true; break }
+            $null = Invoke-CtTaskkill $proc.Id
+            if ($proc.WaitForExit(5000)) { $killOk = $true; break }
+        }
+        $killState = if ($killOk -or $proc.HasExited) { 'child_killed=true' } else { 'child_killed=FALSE_STILL_ALIVE' }
+        Write-RunLog ("FATAL fail-closed kill-on-close job failed for pid $($proc.Id): $jobErr ($killState)")
+        throw "fail-closed: kill-on-close job failed for pid $($proc.Id): $jobErr ($killState)"
+    }
     return $proc
 }
 

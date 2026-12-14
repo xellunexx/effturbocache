@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { resolveSafeStaticPath, startStaticServer } from "./ui-smoke.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -359,6 +360,74 @@ try {
     assert.equal(r.status, 0, `bench-ab-live dry-run failed: ${r.stderr}\n${r.stdout}`);
     assert.match(r.stdout, /LIVE-AB DRYRUN READY/);
     pass("bench-ab-live --dry-run");
+  }
+
+  // 11. ui-smoke static server security hardening (sibling-prefix, traversal, symlink, malformed URI)
+  {
+    const webDir = path.join(tmpDir, "web");
+    const secretDir = path.join(tmpDir, "web-secret"); // shares prefix with "web"!
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.mkdirSync(secretDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, "index.html"), "<h1>ok</h1>", "utf8");
+    fs.writeFileSync(path.join(secretDir, "flag.txt"), "TOP_SECRET", "utf8");
+
+    let hasSymlink = false;
+    try {
+      fs.symlinkSync(path.join(secretDir, "flag.txt"), path.join(webDir, "escape.txt"), "file");
+      hasSymlink = true;
+    } catch {
+      // Unprivileged Windows setups without Developer Mode may disallow file symlinks.
+    }
+
+    assert.equal(resolveSafeStaticPath(webDir, "/index.html").status, 200);
+    assert.equal(resolveSafeStaticPath(webDir, "/../web-secret/flag.txt").status, 403);
+    assert.equal(resolveSafeStaticPath(webDir, "/%2e%2e/web-secret/flag.txt").status, 403);
+    assert.equal(resolveSafeStaticPath(webDir, "/..\\web-secret\\flag.txt").status, 403);
+    assert.equal(resolveSafeStaticPath(webDir, "/%ZZ").status, 400);
+    assert.equal(resolveSafeStaticPath(webDir, "/missing.html").status, 404);
+    if (hasSymlink) {
+      assert.equal(resolveSafeStaticPath(webDir, "/escape.txt").status, 403);
+    }
+
+    const { server, port } = await startStaticServer(webDir);
+    const rawReq = (reqPath) => new Promise((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, path: reqPath, method: "GET" }, (res) => {
+        let body = "";
+        res.on("data", (c) => { body += c; });
+        res.on("end", () => resolve({ status: res.statusCode, body }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    try {
+      assert.equal((await rawReq("/index.html")).status, 200);
+      assert.equal((await rawReq("/../web-secret/flag.txt")).status, 403);
+      assert.equal((await rawReq("/%2e%2e/web-secret/flag.txt")).status, 403);
+      assert.equal((await rawReq("/%ZZ")).status, 400);
+      assert.equal((await rawReq("/does-not-exist.html")).status, 404);
+      if (hasSymlink) {
+        assert.equal((await rawReq("/escape.txt")).status, 403);
+      }
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+    pass("ui-smoke static server traversal & sibling-prefix hardening", hasSymlink ? "with symlink" : "no-symlink env");
+  }
+
+  // 12. Fault injection on check-goal (corrupt JSON + invalid schema fail closed)
+  {
+    const badJson = path.join(tmpDir, "corrupt.goal.json");
+    fs.writeFileSync(badJson, "{ broken-json", "utf8");
+    const r1 = runCli(["check-goal", badJson]);
+    assert.equal(r1.status, 2, `expected exit 2 on corrupt JSON, got ${r1.status}`);
+    assert.match(r1.stderr + r1.stdout, /GOAL INVALID/);
+
+    const badSchema = path.join(tmpDir, "wrong-schema.goal.json");
+    fs.writeFileSync(badSchema, JSON.stringify({ schema: "wrong/1", requirements: [] }), "utf8");
+    const r2 = runCli(["check-goal", badSchema]);
+    assert.equal(r2.status, 2, `expected exit 2 on wrong schema, got ${r2.status}`);
+    assert.match(r2.stderr + r2.stdout, /GOAL SCHEMA ERROR/);
+    pass("check-goal corrupt JSON & schema fault injection");
   }
 
   console.log(`PORTABLE TESTS PASS | ${passed}/${passed} assertions passed`);

@@ -1166,6 +1166,53 @@ try {
     $statusTxt = [System.IO.File]::ReadAllText($statusOut)
     Add-Result 'T18' (($agHashAfter -eq $agHashBefore) -and ($liveAfter -eq $liveOrchTickHash) -and ($statusTxt -match '^# AgentOps Session Orchestrator \(Claude mirror\)') -and ($statusTxt -match 'PROCESSES: ')) 'Antigravity ledger fixture never written; live orch-tick.ps1 unchanged; claude-status.md written' ''
 
+    # ---------- T45 Fail-closed kill-on-close fault injection (claude-worker-host.ps1 + claude-orch-run.ps1) ----------
+    Invoke-Case 'T45' 'fail-closed kill-on-close fault injection: failed job object kills child tree, leaves 0 sleeping survivors, and aborts launch' {
+        $faultDir = Join-Path $box 't45-fault'
+        [void](New-Item -ItemType Directory -Force -Path $faultDir)
+        $marker = 'effturbo_t45_fault_' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+        $hostPs = Join-Path $repo 'scripts\claude-worker-host.ps1'
+        $hostExitF = Join-Path $faultDir 'exit.txt'
+        $hostWorkerF = Join-Path $faultDir 'worker.json'
+        $hostInF = Join-Path $faultDir 'in.txt'; [System.IO.File]::WriteAllText($hostInF, '', $enc)
+        $hostOutF = Join-Path $faultDir 'out.txt'
+        $hostErrF = Join-Path $faultDir 'err.txt'
+        $specPath = Join-Path $faultDir 'spec.json'
+        $specObj = [ordered]@{
+            exe = $ps51
+            args = @('-NoProfile', '-NonInteractive', '-Command', "Start-Sleep -Seconds 30; Write-Output '$marker'")
+            cwd = $faultDir
+            stdin = $hostInF
+            stdout = $hostOutF
+            stderr = $hostErrF
+            exit_file = $hostExitF
+            env = [ordered]@{ AGENTOPS_FAULT_JOB_FAIL = '1' }
+        }
+        [System.IO.File]::WriteAllText($specPath, ($specObj | ConvertTo-Json -Depth 6), $enc)
+        $rh = Invoke-Native $Engine @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $hostPs, '-Spec', $specPath)
+        $hostExitTxt = if (Test-Path -LiteralPath $hostExitF) { [System.IO.File]::ReadAllText($hostExitF) } else { '' }
+        $survivorsA = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($marker) })
+        foreach ($sv in $survivorsA) { Stop-TrackedPid ([int]$sv.ProcessId) }
+
+        # Part B: claude-orch-run.ps1 -TickOnly aborts fail-closed when New-CtKillOnCloseJob throws
+        $prevFault = $env:AGENTOPS_FAULT_JOB_FAIL
+        $env:AGENTOPS_FAULT_JOB_FAIL = '1'
+        try {
+            $runSt = Join-Path $faultDir 'run-state.json'
+            $runOut = Join-Path $faultDir 'run-status.md'
+            $rr = Invoke-Native $Engine @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $runPs, '-Ops', $ops, '-Config', $cfgPath, '-StatePath', $runSt, '-StatusOut', $runOut, '-TickOnly')
+        } finally {
+            if ($null -eq $prevFault) { Remove-Item Env:\AGENTOPS_FAULT_JOB_FAIL -ErrorAction SilentlyContinue } else { $env:AGENTOPS_FAULT_JOB_FAIL = $prevFault }
+        }
+        $runLogs = (@(Get-ChildItem -LiteralPath (Join-Path $faultDir 'claude-orch-runs') -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n")
+        $okA = ($rh.Exit -eq 255) -and ($hostExitTxt -match 'exit=255') -and ($hostExitTxt -match 'fail-closed:') -and (-not (Test-Path -LiteralPath $hostWorkerF)) -and ($survivorsA.Count -eq 0)
+        $okB = ($rr.Exit -eq 1) -and ($rr.Text -match 'CLAUDE ORCH RUN FAIL \| fail-closed:.*child_killed=true') -and ($runLogs -match 'FATAL fail-closed kill-on-close job failed')
+        return [pscustomobject]@{
+            Ok = ($okA -and $okB)
+            Detail = "okA=$okA (exit=$($rh.Exit), survivors=$($survivorsA.Count), exitFile=$hostExitTxt) | okB=$okB (exit=$($rr.Exit), text=$($rr.Text), logLen=$($runLogs.Length))"
+        }
+    }
+
     # ---------- T19 Rule K: nothing this run launched is alive (identity = PID + start time) ----------
     foreach ($sid in @(Get-ChildItem -LiteralPath $reg -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })) { Track-Session $sid }
     $alive = @($tracked | Where-Object { Test-Identity $_ } | ForEach-Object { "$($_.Name) $($_.Pid)" })

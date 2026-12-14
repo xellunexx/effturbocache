@@ -9,7 +9,7 @@ A **cross-platform portable utility layer** (Node >= 18 CLI, regex navigation co
 ```bash
 git clone https://github.com/xellunexx/effturbocache.git
 cd effturbocache
-npm test          # 10/10 portable assertions (Windows / macOS / Linux)
+npm test          # 12/12 portable assertions (Windows / macOS / Linux)
 npm run bench     # reproducible micro-benchmark (codemap, check-goal, FTS5 recall)
 npm run bench:ab  # reproducible same-task A/B run (EFFTURBO_MODE=off vs on on 15 files / 40 tests)
 ```
@@ -52,8 +52,10 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\verify\cla
 
 ### 4. Process Hygiene Policy (`Rule K` — `rules/process-hygiene.md`, `effturbocache proc-audit`)
 - Requires shutting down temporary runtimes, dev servers, headless browsers, and SSH tunnels (locally and on remote VMs) before closing any step (`PROCESSES: <n> stopped | <m> left running`).
-- **Portable verification:** Run `effturbocache proc-audit --baseline .tmp/procs.json` before starting work and `effturbocache proc-audit --diff .tmp/procs.json` at closeout (exits `0` on `PROC-AUDIT CLEAN`, `1` on `PROC-AUDIT UNSAFE`).
-- **Windows lane enforcement (`lane-procs.ps1`):** Tracks PID + creation ticks and command-line scope. Honest limitation: substring matching alone can miss servers launched solely via CWD or detached grandchildren — prefer `--baseline/--diff` or OS job objects where strict containment matters.
+- Process control is explicitly separated into three distinct guarantees:
+  1. **OS-level process containment (Windows `KILL_ON_JOB_CLOSE` Job Objects — fail-closed):** `claude-worker-host.ps1` and `claude-orch-run.ps1` assign every spawned child process to a kill-on-close Job Object. If job creation or assignment fails, the child tree is terminated immediately (`Invoke-CtTaskkill`) and launch aborts (`exit 255` / `exit 1`) — never best-effort.
+  2. **Process ownership (`PID + start_ticks` + ancestor-chain exclusion):** `host.json`, `worker.json`, and `lane-procs.ps1` bind stop actions to exact recorded process start timestamps rather than bare PIDs or process names.
+  3. **Heuristic process audit (`lane-procs.ps1`, `effturbocache proc-audit`):** Inspects command lines and `--baseline/--diff` runtime snapshots (`PROC-AUDIT CLEAN` exit `0` / `PROC-AUDIT UNSAFE` exit `1`). This is an **audit sweep, not full OS containment** — processes spawned solely via working directory without path arguments or detached grandchildren require OS Job Objects for strict containment.
 
 ### 5. Local SQLite FTS5 Memory MCP (`mcp/rig-mem/server.py`) + Optional Context Mode
 - **Strictly local-only by default (`allow_external_llm: false`):** Stores cross-session notes in `${EFFTURBO_HOME:-~/.effturbocache}/rig.sqlite3` with WAL + FTS5 BM25 recall (`0.44 ms` median across 100 entries in local micro-bench).
@@ -77,6 +79,7 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\verify\cla
 
 - **Reproducible in this repo (`npm run bench:ab`, 15 source files / 10 test files / 40 baseline tests):**
   - Same task: fix an inclusive `>= $1000` tax bug, add `GET /api/v1/reports/tax-summary` to `ROUTES`, and resolve an affected route-count contract assertion (`test/integration/contract-trap.test.mjs`).
+  - **Scope of proof:** This deterministic benchmark proves reduced file-discovery reads and fewer test-file executions on the fixed 15-file fixture scenario. It does **not** automatically prove identical savings across arbitrary repositories, lower end-to-end LLM dollar spend across all models, or higher answer quality — establishing those claims requires multi-task live A/B runs via `scripts/bench-ab-live.mjs` measuring input/cached/output tokens, evaluator overhead, wall-clock duration, and pass rates.
 
 | Metric | Arm A (`EFFTURBO_MODE=off`) | Arm B (`EFFTURBO_MODE=on`) | Measured Delta |
 |---|---:|---:|---:|
@@ -88,10 +91,10 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\verify\cla
 | **Ship & Hygiene Gates** | unverified | `check-goal --verify` + `proc-audit CLEAN` | **PASS** |
 
 - **Additional reproducible checks:**
-  - `npm test`: `10/10` cross-platform assertions (`doctor`, `codemap` + truncation warning, `check-goal --verify`, `proc-audit --baseline/--diff`, `rig-mem` privacy boundary + Ollama mock, `npm pack`, `toggle on/off/status`, `bench:ab`, `bench:ab:live --dry-run`).
+  - `npm test`: `12/12` cross-platform assertions (`doctor`, `codemap` + truncation warning, `check-goal --verify`, `proc-audit --baseline/--diff`, `rig-mem` privacy boundary + Ollama mock, `npm pack`, `toggle on/off/status`, `bench:ab`, `bench:ab:live --dry-run`, `ui-smoke` static traversal/sibling-prefix/symlink checks, and `check-goal` fault-injection).
   - `npm run bench`: `codemap` (`~106–155 ms`), `check-goal` (`~42–63 ms`), `rig-mem` FTS5 recall (`0.40 ms` median over stdio RPC on 100 rows).
   - `verify/briefs-v5-selftest/run-selftest.ps1`: `22/22` passing cases on Windows PowerShell 5.1.
-  - `verify/claude-orch-selftest/run-selftest.ps1`: `47/47` passing assertions on Windows PowerShell 5.1.
+  - `verify/claude-orch-selftest/run-selftest.ps1`: `48/48` passing assertions on Windows PowerShell 5.1 (including `T45` fail-closed kill-on-close fault injection).
 - **Author-environment telemetry (not independently reproducible from this repo):**
   - Logged via `scripts/rig-scorecard.ps1` on private client projects whose transcripts cannot be published: across a 12-hour window, early baseline turns (`n=4`) vs later mature turns (`n=7`) saw `-52.5%` peak context (`377K -> 179K`) and `-57.2%` uncached input; 8 auto-rotated orchestrator cycles vs 1 unrotated session saw `-80.1%` peak context (`494K -> 98.5K`). Methodological caveats: small unequal sample sizes (`n=4` vs `n=7`, `n=1` vs `n=8`), heartbeat tick overhead is not netted out, and a separate private `35m -> 125s` Python test speedup combined `pytest-xdist` parallelization with Tier 0/1 impacted selection.
 

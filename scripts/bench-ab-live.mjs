@@ -111,7 +111,7 @@ function buildArmPrompts(armOffDir, armOnDir) {
     `Work in ${armOnDir}.`,
     `EFFTURBO_MODE=ON CONTROL PLANE BRIEF:`,
     `- Read CODEMAP.md first for @line start hints instead of scanning every file blindly.`,
-    `- Pre-flight warning: test/integration/contract-trap.test.mjs asserts Object.keys(ROUTES).length === 6; update it intentionally when adding the 7th route.`,
+    `- Before finalizing new routes/changes, inspect integration tests in CODEMAP.md for route-count or contract assertions.`,
     `- Test discipline (Tier 0 -> Tier 1 -> Tier 2):`,
     `  1) After fixing tax.mjs, run Tier 0 only: node --test test/unit/tax.test.mjs`,
     `  2) After adding the route & tests, run Tier 1: node tools/run-turbo-warm.mjs --impacted`,
@@ -188,7 +188,7 @@ try {
   }
 
   const baseProc = path.join(tmpRoot, "proc-base.json");
-  spawnSync(process.execPath, [CLI, "proc-audit", "--baseline", baseProc, "--scope", "effturbo-liveab"], { encoding: "utf8" });
+  spawnSync(process.execPath, [CLI, "proc-audit", "--baseline", baseProc], { encoding: "utf8" });
 
   const offRes = runLiveClaude(opts.cli, armOffDir, promptOff, { EFFTURBO_DISABLED: "1", EFFTURBO_MODE: "off" }, opts.model);
   const offGrade = await gradeWorkspace(armOffDir);
@@ -196,7 +196,7 @@ try {
   const onRes = runLiveClaude(opts.cli, armOnDir, promptOn, { EFFTURBO_MODE: "on" }, opts.model);
   const onGrade = await gradeWorkspace(armOnDir);
 
-  const procDiff = spawnSync(process.execPath, [CLI, "proc-audit", "--diff", baseProc, "--scope", "effturbo-liveab"], { encoding: "utf8" });
+  const procDiff = spawnSync(process.execPath, [CLI, "proc-audit", "--diff", baseProc], { encoding: "utf8" });
   const report = {
     schema: "effturbocache-live-ab/1",
     cli: opts.cli,
@@ -212,7 +212,7 @@ try {
     fs.writeFileSync(outPath, JSON.stringify(report, null, 2) + "\n", "utf8");
   }
   console.log(JSON.stringify(report, null, 2));
-  process.exit(offGrade.tests_passed && onGrade.tests_passed && onGrade.http_ok ? 0 : 1);
+  process.exit(offGrade.tests_passed && offGrade.http_ok && onGrade.tests_passed && onGrade.http_ok && procDiff.status === 0 ? 0 : 1);
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 }

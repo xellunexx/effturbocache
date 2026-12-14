@@ -87,9 +87,19 @@ function Load-State {
     }
 }
 
+function Write-AtomicUtf8([string]$TargetPath, [string]$Content) {
+    $tmp = "$TargetPath.tmp.$PID." + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    [System.IO.File]::WriteAllText($tmp, $Content, $utf8NoBom)
+    if (Test-Path -LiteralPath $TargetPath) {
+        [System.IO.File]::Replace($tmp, $TargetPath, $null)
+    } else {
+        [System.IO.File]::Move($tmp, $TargetPath)
+    }
+}
+
 function Save-State($st) {
     $st.updated_at = "$nowLocal Europe/Sofia"
-    [System.IO.File]::WriteAllText($StatePath, ($st | ConvertTo-Json -Depth 10) + "`r`n", $utf8NoBom)
+    Write-AtomicUtf8 $StatePath (($st | ConvertTo-Json -Depth 10) + "`r`n")
 }
 
 function Get-SessionRec($st, [string]$Id) {
@@ -465,7 +475,7 @@ if ($running.Count -gt 0) {
 $md.Add("")
 $md.Add("PROCESSES: 0 stopped (none) | 0 left running (0)")
 $boardText = ($md -join "`r`n") + "`r`n"
-[System.IO.File]::WriteAllText($StatusOut, $boardText, $utf8NoBom)
+Write-AtomicUtf8 $StatusOut $boardText
 
 Write-Output "ORCH TICK OK | time=$nowLocal | running=$($running.Count) | needs_eval=$($toEval.Count) | paused=$($paused.Count)"
 foreach ($r in $running) { Write-Output "  RUNNING    $($r.Id) | lane=$($r.Lane) | $($r.Title)" }

@@ -24,7 +24,8 @@ Usage:
   effturbocache codemap [--root <dir>] [--out <file>]     Generate 0-token @line CODEMAP.md
   effturbocache init-goal --pipeline <slug> --outcome "<text>" [--out <file>]
                                                           Scaffold agentops-goal/1 GOAL.json
-  effturbocache check-goal <path> [--verify] [--strict] [--waiver-dir <dir>] [--force] [--allow-bypass]
+  effturbocache seal-goal <path> [--manifest-dir <dir>]   Seal authoritative GOAL manifest outside the repo
+  effturbocache check-goal <path> [--verify] [--strict] [--waiver-dir <dir>] [--manifest-dir <dir>] [--require-seal] [--force] [--allow-bypass]
                                                           Evaluate GOAL.json SHIP_LOCK (0=GOAL_MET, 2=LOCKED, 3=BYPASSED)
   effturbocache waive <goal.json> --req <REQ-ID> --operator <name> --reason "<why>" [--waiver-dir <dir>]
                                                           Issue an external SHA-256 operator waiver receipt outside the repo
@@ -94,19 +95,38 @@ function cmdToggle(argv = []) {
   process.exit(0);
 }
 
+const BOOL_FLAGS = new Set([
+  "verify",
+  "strict",
+  "force",
+  "allow-bypass",
+  "require-seal",
+  "help",
+  "h"
+]);
+
 function parseFlags(argv) {
   const pos = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith("--")) {
-      const k = a.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
-        flags[k] = next;
-        i++;
+      const raw = a.slice(2);
+      const eq = raw.indexOf("=");
+      if (eq >= 0) {
+        const k = raw.slice(0, eq);
+        const v = raw.slice(eq + 1);
+        flags[k] = BOOL_FLAGS.has(k) ? (v !== "false" && v !== "0") : v;
+      } else if (BOOL_FLAGS.has(raw)) {
+        flags[raw] = true;
       } else {
-        flags[k] = true;
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("--")) {
+          flags[raw] = next;
+          i++;
+        } else {
+          flags[raw] = true;
+        }
       }
     } else {
       pos.push(a);
@@ -205,12 +225,36 @@ function defaultWaiverDir(flags = {}) {
   return path.join(getEffHome(), "waivers");
 }
 
+function defaultManifestDir(flags = {}) {
+  if (typeof flags["manifest-dir"] === "string" && flags["manifest-dir"].trim()) {
+    return path.resolve(flags["manifest-dir"].trim());
+  }
+  return path.join(getEffHome(), "goals");
+}
+
+function isSubpathOrSame(parentDir, childPath) {
+  const p = path.resolve(parentDir);
+  const c = path.resolve(childPath);
+  const rel = path.relative(process.platform === "win32" ? p.toLowerCase() : p, process.platform === "win32" ? c.toLowerCase() : c);
+  return rel === "" || (!rel.startsWith(".." + path.sep) && rel !== ".." && !path.isAbsolute(rel));
+}
+
 function safeSlug(s) {
   return String(s || "").replace(/[^a-zA-Z0-9._-]+/g, "_");
 }
 
+function shortHash8(text) {
+  return crypto.createHash("sha256").update(String(text), "utf8").digest("hex").slice(0, 8);
+}
+
 function waiverFilePath(waiverDir, pipeline, reqId) {
-  return path.join(waiverDir, `${safeSlug(pipeline)}--${safeSlug(reqId)}.waiver.json`);
+  const h = shortHash8(`${pipeline}\0${reqId}`);
+  return path.join(waiverDir, `${safeSlug(pipeline)}--${safeSlug(reqId)}-${h}.waiver.json`);
+}
+
+function manifestFilePath(manifestDir, pipeline) {
+  const h = shortHash8(String(pipeline || ""));
+  return path.join(manifestDir, `${safeSlug(pipeline)}-${h}.manifest.json`);
 }
 
 function computeReqSha256(pipeline, req) {
@@ -219,13 +263,32 @@ function computeReqSha256(pipeline, req) {
     id: String(req?.id || ""),
     title: String(req?.title || ""),
     acceptance_check: String(req?.acceptance_check || ""),
-    source: String(req?.source || "")
+    source: String(req?.source || ""),
+    verify_cmd: req?.verify_cmd ?? ""
   });
   return crypto.createHash("sha256").update(payload, "utf8").digest("hex");
 }
 
-function computeWaiverHmac(receipt, secret) {
+function computeGoalManifestSha256(data) {
   const payload = JSON.stringify({
+    pipeline: String(data?.pipeline || ""),
+    requirements: (Array.isArray(data?.requirements) ? data.requirements : []).map((r) => ({
+      id: String(r?.id || "").trim(),
+      title: typeof r?.title === "string" ? r.title : "",
+      source: typeof r?.source === "string" ? r.source : "",
+      acceptance_check: typeof r?.acceptance_check === "string" ? r.acceptance_check : "",
+      verify_cmd: r?.verify_cmd ?? ""
+    }))
+  });
+  return crypto.createHash("sha256").update(payload, "utf8").digest("hex");
+}
+
+function computeHmacOver(objWithoutHmac, secret) {
+  return crypto.createHmac("sha256", String(secret)).update(JSON.stringify(objWithoutHmac), "utf8").digest("hex");
+}
+
+function computeWaiverHmac(receipt, secret) {
+  return computeHmacOver({
     schema: receipt.schema,
     pipeline: receipt.pipeline,
     req_id: receipt.req_id,
@@ -233,8 +296,16 @@ function computeWaiverHmac(receipt, secret) {
     operator: receipt.operator,
     reason: receipt.reason,
     issued_utc: receipt.issued_utc
-  });
-  return crypto.createHmac("sha256", String(secret)).update(payload, "utf8").digest("hex");
+  }, secret);
+}
+
+function computeManifestHmac(manifest, secret) {
+  return computeHmacOver({
+    schema: manifest.schema,
+    pipeline: manifest.pipeline,
+    goal_sha256: manifest.goal_sha256,
+    sealed_utc: manifest.sealed_utc
+  }, secret);
 }
 
 function timingSafeHexEqual(a, b) {
@@ -246,7 +317,153 @@ function timingSafeHexEqual(a, b) {
   return b1.length === b2.length && crypto.timingSafeEqual(b1, b2);
 }
 
-function verifyExternalWaiver(waiverDir, pipeline, req) {
+function parseVerifyCmdTokens(cmdStr) {
+  const tokens = [];
+  let cur = "";
+  let quote = null;
+  let hasToken = false;
+  for (let i = 0; i < cmdStr.length; i++) {
+    const ch = cmdStr[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else if (quote === '"' && ch === "\\" && i + 1 < cmdStr.length && (cmdStr[i + 1] === '"' || cmdStr[i + 1] === "\\")) {
+        cur += cmdStr[++i];
+      } else {
+        cur += ch;
+      }
+      hasToken = true;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      hasToken = true;
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = "";
+        hasToken = false;
+      }
+    } else {
+      cur += ch;
+      hasToken = true;
+    }
+  }
+  if (quote) return { error: "unterminated quote in verify_cmd" };
+  if (hasToken) tokens.push(cur);
+  if (tokens.length === 0 || !tokens[0]) return { error: "empty verify_cmd" };
+  return { tokens };
+}
+
+function resolveExecutablePathOnly(exe, cwd) {
+  if (exe.includes("/") || exe.includes("\\")) {
+    const abs = path.isAbsolute(exe) ? exe : path.resolve(cwd, exe);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      return { error: `executable not found: ${exe}`, code: "VERIFY_CMD_NOT_FOUND" };
+    }
+    return { exe: abs };
+  }
+  const pathEntries = String(process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const exts = process.platform === "win32"
+    ? (path.extname(exe) ? [""] : String(process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean))
+    : [""];
+  const cwdResolved = path.resolve(cwd);
+  for (const dir of pathEntries) {
+    let dirResolved;
+    try {
+      dirResolved = path.resolve(dir);
+    } catch {
+      continue;
+    }
+    // Never load bare command names from cwd or inside cwd (blocks Win32 CWD binary hijacking)
+    if (isSubpathOrSame(cwdResolved, dirResolved) || isSubpathOrSame(dirResolved, cwdResolved)) {
+      if (dirResolved.toLowerCase() === cwdResolved.toLowerCase()) continue;
+    }
+    for (const ext of exts) {
+      const cand = path.join(dirResolved, ext && !exe.toLowerCase().endsWith(ext.toLowerCase()) ? `${exe}${ext}` : exe);
+      try {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+          return { exe: cand };
+        }
+      } catch {}
+    }
+  }
+  return { error: `bare command '${exe}' not found on safe PATH`, code: "VERIFY_CMD_NOT_FOUND" };
+}
+
+function runSafeVerifyCmd(verifyCmd, cwd) {
+  let exe;
+  let cmdArgs;
+  if (Array.isArray(verifyCmd)) {
+    if (verifyCmd.length === 0 || !verifyCmd.every((x) => typeof x === "string" && x.length > 0)) {
+      return { ok: false, code: "VERIFY_CMD_INVALID", detail: "verify_cmd array must contain non-empty strings" };
+    }
+    exe = verifyCmd[0];
+    cmdArgs = verifyCmd.slice(1);
+  } else if (typeof verifyCmd === "string") {
+    if (/[&|;<>`\r\n]|\$\(/.test(verifyCmd)) {
+      return { ok: false, code: "VERIFY_CMD_UNSAFE_SHELL", detail: "shell metacharacters (&, |, ;, <, >, `, $() ) are forbidden in verify_cmd" };
+    }
+    const parsed = parseVerifyCmdTokens(verifyCmd.trim());
+    if (parsed.error) {
+      return { ok: false, code: "VERIFY_CMD_INVALID", detail: parsed.error };
+    }
+    [exe, ...cmdArgs] = parsed.tokens;
+  } else {
+    return { ok: false, code: "VERIFY_CMD_INVALID", detail: "verify_cmd must be a string or string[]" };
+  }
+
+  const resolved = resolveExecutablePathOnly(exe, cwd);
+  if (resolved.error) {
+    return { ok: false, code: resolved.code, detail: resolved.error };
+  }
+
+  const vr = spawnSync(resolved.exe, cmdArgs, {
+    shell: false,
+    cwd,
+    encoding: "utf8",
+    timeout: 60000,
+    windowsHide: true
+  });
+  if (vr.error) {
+    return { ok: false, code: "VERIFY_CMD_FAIL", detail: vr.error.message };
+  }
+  return { ok: vr.status === 0, code: vr.status === 0 ? undefined : "VERIFY_CMD_FAIL", status: vr.status ?? 1, exe: resolved.exe };
+}
+
+function verifyGoalManifest(manifestDir, data, requireSeal) {
+  const mPath = manifestFilePath(manifestDir, data.pipeline);
+  if (!fs.existsSync(mPath)) {
+    if (requireSeal) {
+      return { ok: false, code: "GOAL_UNSEALED", detail: `missing sealed manifest (${mPath})` };
+    }
+    return { ok: true, sealed: false };
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(mPath, "utf8"));
+  } catch (err) {
+    return { ok: false, code: "GOAL_MANIFEST_INVALID", detail: `unreadable manifest: ${err.message}` };
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) || manifest.schema !== "effturbocache-goal-manifest/1" || String(manifest.pipeline || "") !== String(data.pipeline || "")) {
+    return { ok: false, code: "GOAL_MANIFEST_INVALID", detail: "manifest schema or pipeline mismatch" };
+  }
+  const secret = process.env.EFFTURBO_WAIVER_SECRET;
+  if (manifest.hmac_sha256 && !secret) {
+    return { ok: false, code: "GOAL_SECRET_REQUIRED", detail: "manifest carries hmac_sha256 but EFFTURBO_WAIVER_SECRET is unset" };
+  }
+  if (secret) {
+    const wantHmac = computeManifestHmac(manifest, secret);
+    if (!timingSafeHexEqual(manifest.hmac_sha256, wantHmac)) {
+      return { ok: false, code: "GOAL_HMAC_INVALID", detail: "manifest HMAC mismatch" };
+    }
+  }
+  const wantSha = computeGoalManifestSha256(data);
+  if (String(manifest.goal_sha256 || "").toLowerCase() !== wantSha) {
+    return { ok: false, code: "GOAL_MANIFEST_MISMATCH", detail: "GOAL.json requirements/verify_cmd modified after seal-goal" };
+  }
+  return { ok: true, sealed: true, path: mPath };
+}
+
+function verifyExternalWaiver(waiverDir, pipeline, req, strictMode = false) {
   const rPath = waiverFilePath(waiverDir, pipeline, req.id);
   if (!fs.existsSync(rPath)) {
     return { ok: false, code: "WAIVER_UNVERIFIED", detail: `missing external receipt (${rPath})` };
@@ -258,11 +475,18 @@ function verifyExternalWaiver(waiverDir, pipeline, req) {
     return { ok: false, code: "WAIVER_UNVERIFIED", detail: `unreadable receipt: ${err.message}` };
   }
   if (
+    !receipt ||
+    typeof receipt !== "object" ||
+    Array.isArray(receipt) ||
     receipt.schema !== "effturbocache-waiver/1" ||
-    String(receipt.pipeline || "") !== String(pipeline || "") ||
-    String(receipt.req_id || "") !== String(req.id || "") ||
-    !String(receipt.operator || "").trim() ||
-    !String(receipt.reason || "").trim()
+    typeof receipt.pipeline !== "string" ||
+    receipt.pipeline !== String(pipeline || "") ||
+    typeof receipt.req_id !== "string" ||
+    receipt.req_id !== String(req.id || "") ||
+    typeof receipt.operator !== "string" ||
+    !receipt.operator.trim() ||
+    typeof receipt.reason !== "string" ||
+    !receipt.reason.trim()
   ) {
     return { ok: false, code: "WAIVER_UNVERIFIED", detail: "receipt schema or identity mismatch" };
   }
@@ -271,6 +495,12 @@ function verifyExternalWaiver(waiverDir, pipeline, req) {
     return { ok: false, code: "WAIVER_HASH_MISMATCH", detail: "requirement changed after waiver was issued" };
   }
   const secret = process.env.EFFTURBO_WAIVER_SECRET;
+  if (receipt.hmac_sha256 && !secret) {
+    return { ok: false, code: "WAIVER_SECRET_REQUIRED", detail: "receipt carries hmac_sha256 but EFFTURBO_WAIVER_SECRET is unset" };
+  }
+  if (strictMode && !secret) {
+    return { ok: false, code: "WAIVER_SECRET_REQUIRED", detail: "EFFTURBO_WAIVER_SECRET is required under --strict" };
+  }
   if (secret) {
     const wantHmac = computeWaiverHmac(receipt, secret);
     if (!timingSafeHexEqual(receipt.hmac_sha256, wantHmac)) {
@@ -278,6 +508,59 @@ function verifyExternalWaiver(waiverDir, pipeline, req) {
     }
   }
   return { ok: true, receipt, path: rPath };
+}
+
+function loadValidGoalFile(full) {
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(full, "utf8"));
+  } catch (err) {
+    return { error: `GOAL INVALID (${full}): ${err.message} | ship_lock=LOCKED` };
+  }
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data) ||
+    data.schema !== "agentops-goal/1" ||
+    typeof data.pipeline !== "string" ||
+    !data.pipeline.trim() ||
+    !Array.isArray(data.requirements) ||
+    data.requirements.length === 0
+  ) {
+    return { error: `GOAL SCHEMA ERROR (${full}): expected schema=agentops-goal/1 with non-empty string pipeline and >=1 requirements | ship_lock=LOCKED` };
+  }
+  return { data };
+}
+
+function cmdSealGoal(argv = []) {
+  const { pos, flags } = parseFlags(argv);
+  const target = pos[0];
+  if (!target) {
+    console.error("Usage: effturbocache seal-goal <path-to-goal.json> [--manifest-dir <dir>]");
+    process.exit(2);
+  }
+  const full = path.resolve(target);
+  const loaded = loadValidGoalFile(full);
+  if (loaded.error) {
+    console.error(loaded.error);
+    process.exit(2);
+  }
+  const data = loaded.data;
+  const manifestDir = defaultManifestDir(flags);
+  const manifest = {
+    schema: "effturbocache-goal-manifest/1",
+    pipeline: data.pipeline,
+    goal_sha256: computeGoalManifestSha256(data),
+    sealed_utc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z")
+  };
+  if (process.env.EFFTURBO_WAIVER_SECRET) {
+    manifest.hmac_sha256 = computeManifestHmac(manifest, process.env.EFFTURBO_WAIVER_SECRET);
+  }
+  fs.mkdirSync(manifestDir, { recursive: true });
+  const outPath = manifestFilePath(manifestDir, data.pipeline);
+  fs.writeFileSync(outPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  console.log(`GOAL SEALED | pipeline=${manifest.pipeline} | sha=${manifest.goal_sha256.slice(0, 12)} | hmac=${Boolean(manifest.hmac_sha256)} | path=${outPath}`);
+  process.exit(0);
 }
 
 function cmdWaive(argv = []) {
@@ -291,18 +574,13 @@ function cmdWaive(argv = []) {
     process.exit(2);
   }
   const full = path.resolve(target);
-  let data;
-  try {
-    data = JSON.parse(fs.readFileSync(full, "utf8"));
-  } catch (err) {
-    console.error(`GOAL INVALID (${full}): ${err.message}`);
+  const loaded = loadValidGoalFile(full);
+  if (loaded.error) {
+    console.error(loaded.error);
     process.exit(2);
   }
-  if (data.schema !== "agentops-goal/1" || !Array.isArray(data.requirements) || !data.pipeline) {
-    console.error(`GOAL SCHEMA ERROR (${full}): expected agentops-goal/1 with pipeline and requirements`);
-    process.exit(2);
-  }
-  const req = data.requirements.find((r) => String(r.id || "").trim() === reqId);
+  const data = loaded.data;
+  const req = data.requirements.find((r) => r && typeof r === "object" && typeof r.id === "string" && r.id.trim() === reqId);
   if (!req) {
     console.error(`WAIVER ERROR: requirement '${reqId}' not found in ${full}`);
     process.exit(2);
@@ -310,7 +588,7 @@ function cmdWaive(argv = []) {
   const waiverDir = defaultWaiverDir(flags);
   const receipt = {
     schema: "effturbocache-waiver/1",
-    pipeline: String(data.pipeline),
+    pipeline: data.pipeline,
     req_id: reqId,
     req_sha256: computeReqSha256(data.pipeline, req),
     operator,
@@ -329,31 +607,40 @@ function cmdWaive(argv = []) {
 
 function cmdCheckGoal(argv) {
   const { pos, flags } = parseFlags(argv);
+  const runVerify = Boolean(flags.verify);
+  const strict = Boolean(flags.strict);
+  const requireSeal = Boolean(flags["require-seal"]);
   const mode = getModeState();
-  if (!mode.enabled && !flags.force) {
+  // In --strict mode, OFF mode / mode.json can NEVER bypass the ship gate.
+  if (!mode.enabled && !flags.force && !strict) {
     console.log(`EFFTURBO_MODE=OFF | SHIP_LOCK_BYPASSED (check-goal; source=${mode.source}; pass --force to enforce or --allow-bypass to exit 0)`);
     process.exit(flags["allow-bypass"] ? 0 : 3);
   }
-  const runVerify = Boolean(flags.verify);
-  const strict = Boolean(flags.strict);
   const waiverDir = defaultWaiverDir(flags);
+  const manifestDir = defaultManifestDir(flags);
   const target = pos[0];
   if (!target) {
-    console.error("Usage: effturbocache check-goal <path-to-goal.json> [--verify] [--strict] [--waiver-dir <dir>] [--force] [--allow-bypass]");
+    console.error("Usage: effturbocache check-goal <path-to-goal.json> [--verify] [--strict] [--waiver-dir <dir>] [--manifest-dir <dir>] [--require-seal] [--force] [--allow-bypass]");
     process.exit(2);
   }
   const full = path.resolve(target);
-  let data;
-  try {
-    data = JSON.parse(fs.readFileSync(full, "utf8"));
-  } catch (err) {
-    console.error(`GOAL INVALID (${full}): ${err.message} | ship_lock=LOCKED`);
+  if (strict && (isSubpathOrSame(path.dirname(full), waiverDir) || isSubpathOrSame(process.cwd(), waiverDir))) {
+    console.error(`WAIVER_DIR_UNTRUSTED (${waiverDir}): --waiver-dir cannot reside inside the workspace under --strict | ship_lock=LOCKED`);
     process.exit(2);
   }
-  if (data.schema !== "agentops-goal/1" || !Array.isArray(data.requirements) || data.requirements.length === 0) {
-    console.error(`GOAL SCHEMA ERROR (${full}): expected schema=agentops-goal/1 with >=1 requirements | ship_lock=LOCKED`);
+  const loaded = loadValidGoalFile(full);
+  if (loaded.error) {
+    console.error(loaded.error);
     process.exit(2);
   }
+  const data = loaded.data;
+
+  const manifestCheck = verifyGoalManifest(manifestDir, data, requireSeal);
+  if (!manifestCheck.ok) {
+    console.error(`GOAL ${data.pipeline} | ${manifestCheck.code}: ${manifestCheck.detail} | SHIP_LOCKED`);
+    process.exit(2);
+  }
+
   let machineVerified = 0;
   let declared = 0;
   let waived = 0;
@@ -362,71 +649,83 @@ function cmdCheckGoal(argv) {
   const openItems = [];
   const seenIds = new Set();
   for (const r of data.requirements) {
-    if (!r || typeof r !== "object" || Array.isArray(r) || !String(r.id || "").trim()) {
+    if (!r || typeof r !== "object" || Array.isArray(r) || typeof r.id !== "string" || !r.id.trim()) {
       failed++;
       openItems.push("UNKNOWN(INVALID_REQ_ENTRY)");
       continue;
     }
-    const reqId = String(r.id).trim();
-    if (seenIds.has(reqId)) {
+    const reqId = r.id.trim();
+    const normId = reqId.toUpperCase();
+    if (seenIds.has(normId)) {
       failed++;
       openItems.push(`${reqId}(DUPLICATE_REQ_ID)`);
       continue;
     }
-    seenIds.add(reqId);
-    const st = String(r.status || "PENDING").toUpperCase();
-    const hasEvidence = String(r.evidence || "").trim().length > 0;
-    const verifyCmd = String(r.verify_cmd || "").trim();
+    seenIds.add(normId);
+    if (r.status !== undefined && typeof r.status !== "string") {
+      failed++;
+      openItems.push(`${reqId}(INVALID_STATUS_TYPE)`);
+      continue;
+    }
+    const st = String(r.status || "PENDING").trim().toUpperCase();
+    const evValidType = r.evidence === undefined || typeof r.evidence === "string";
+    if (!evValidType) {
+      failed++;
+      openItems.push(`${reqId}(INVALID_EVIDENCE_TYPE)`);
+      continue;
+    }
+    const hasEvidence = typeof r.evidence === "string" && r.evidence.trim().length > 0;
+    const hasVerifyCmd = Array.isArray(r.verify_cmd) || (typeof r.verify_cmd === "string" && r.verify_cmd.trim().length > 0);
 
     if (st === "WAIVED_BY_OPERATOR") {
-      const wv = verifyExternalWaiver(waiverDir, data.pipeline, r);
+      const wv = verifyExternalWaiver(waiverDir, data.pipeline, r, strict);
       if (wv.ok) {
         waived++;
       } else {
         failed++;
-        openItems.push(`${r.id}(${wv.code})`);
+        openItems.push(`${reqId}(${wv.code})`);
       }
       continue;
     }
 
     let ranAndPassed = false;
-    if (runVerify && verifyCmd) {
-      const vr = spawnSync(verifyCmd, { shell: true, cwd: path.dirname(full), encoding: "utf8" });
-      if (vr.status === 0) {
-        console.log(`[VERIFY PASS] ${r.id}: ${verifyCmd}`);
+    if (runVerify && hasVerifyCmd) {
+      const vr = runSafeVerifyCmd(r.verify_cmd, path.dirname(full));
+      if (vr.ok) {
+        console.log(`[VERIFY PASS] ${reqId}: ${Array.isArray(r.verify_cmd) ? r.verify_cmd.join(" ") : r.verify_cmd}`);
         ranAndPassed = true;
       } else {
-        console.log(`[VERIFY FAIL exit=${vr.status ?? 1}] ${r.id}: ${verifyCmd}`);
+        console.log(`[VERIFY FAIL ${vr.code}${vr.status !== undefined ? ` exit=${vr.status}` : ""}] ${reqId}: ${vr.detail || r.verify_cmd}`);
         failed++;
-        openItems.push(`${r.id}(VERIFY_CMD_FAIL)`);
+        openItems.push(`${reqId}(${vr.code})`);
         continue;
       }
     }
 
     if (st === "VERIFIED") {
-      if (ranAndPassed) {
+      if (!hasEvidence) {
+        failed++;
+        openItems.push(`${reqId}(UNVERIFIED_NO_EVIDENCE)`);
+      } else if (ranAndPassed) {
         machineVerified++;
       } else if (strict) {
         failed++;
-        openItems.push(`${r.id}(UNVERIFIED_DECLARATION_ONLY)`);
-      } else if (hasEvidence) {
-        declared++;
+        openItems.push(`${reqId}(UNVERIFIED_DECLARATION_ONLY)`);
       } else {
-        failed++;
-        openItems.push(`${r.id}(UNVERIFIED_NO_EVIDENCE)`);
+        declared++;
       }
     } else if (st === "FAILED_VERIFY") {
       failed++;
-      openItems.push(`${r.id}(FAILED_VERIFY)`);
+      openItems.push(`${reqId}(FAILED_VERIFY)`);
     } else {
       pending++;
-      openItems.push(`${r.id}(${st})`);
+      openItems.push(`${reqId}(${st})`);
     }
   }
   const total = data.requirements.length;
   const satisfied = machineVerified + declared + waived;
   const locked = pending > 0 || failed > 0;
-  console.log(`GOAL ${data.pipeline || path.basename(full)} | REQS: ${satisfied}/${total} VERIFIED (machine=${machineVerified}, declared=${declared}, waived=${waived}) | ${locked ? "SHIP_LOCKED" : "GOAL_MET"}`);
+  console.log(`GOAL ${data.pipeline} | REQS: ${satisfied}/${total} VERIFIED (machine=${machineVerified}, declared=${declared}, waived=${waived}${manifestCheck.sealed ? ", sealed=true" : ""}) | ${locked ? "SHIP_LOCKED" : "GOAL_MET"}`);
   if (openItems.length) {
     console.log(`OPEN: ${openItems.join(", ")}`);
   }
@@ -590,6 +889,7 @@ if (!sub || sub === "-h" || sub === "--help" || sub === "help") {
 if (sub === "toggle") cmdToggle(rest);
 else if (sub === "codemap") cmdCodemap(rest);
 else if (sub === "init-goal") cmdInitGoal(rest);
+else if (sub === "seal-goal") cmdSealGoal(rest);
 else if (sub === "check-goal") cmdCheckGoal(rest);
 else if (sub === "waive") cmdWaive(rest);
 else if (sub === "proc-audit") cmdProcAudit(rest);

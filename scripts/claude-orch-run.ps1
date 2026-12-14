@@ -51,6 +51,7 @@ function Write-RunLog([string]$Msg) {
 }
 
 function Start-JobbedChild([string]$Exe, [string]$ArgLine, [string]$Cwd, [string]$In, [string]$Out, [string]$Err) {
+    Initialize-CtJobType   # pre-compile C# Job helper BEFORE Start-Process
     $p = @{ FilePath = $Exe; ArgumentList = $ArgLine; WorkingDirectory = $Cwd; RedirectStandardOutput = $Out; RedirectStandardError = $Err; WindowStyle = 'Hidden'; PassThru = $true }
     if ($In) { $p['RedirectStandardInput'] = $In }
     $proc = Start-Process @p
@@ -59,6 +60,10 @@ function Start-JobbedChild([string]$Exe, [string]$ArgLine, [string]$Cwd, [string
         $null = New-CtKillOnCloseJob $proc
     } catch {
         $jobErr = $_.Exception.Message
+        if ($proc.HasExited -and $env:AGENTOPS_FAULT_JOB_FAIL -ne '1') {
+            Write-RunLog ("NOTE child pid $($proc.Id) already exited before job assign")
+            return $proc
+        }
         $killOk = $false
         for ($a = 0; $a -lt 2; $a++) {
             if ($proc.HasExited) { $killOk = $true; break }
@@ -276,6 +281,7 @@ try {
 catch {
     Write-RunLog ("ERROR: " + $_.Exception.Message)
     Write-Output ("CLAUDE ORCH RUN FAIL | " + $_.Exception.Message)
+    Write-ProcLine @()
     $script:RunExit = 1
 }
 finally {

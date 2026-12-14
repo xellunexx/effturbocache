@@ -46,9 +46,10 @@ $selfId = Get-ClaudeSelfSessionId
 $ledgerKey = [System.BitConverter]::ToString(([System.Security.Cryptography.SHA256]::Create()).ComputeHash(
     [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-CtFullPath $StatePath).ToLowerInvariant()))).Replace('-', '').Substring(0, 16)
 $script:LedgerMutex = New-Object System.Threading.Mutex($false, "Local\AgentOpsClaudeLedger-$ledgerKey")
-$gotLedger = $false
-try { $gotLedger = $script:LedgerMutex.WaitOne(60000) } catch [System.Threading.AbandonedMutexException] { $gotLedger = $true }
-if (-not $gotLedger) { throw "Ledger busy for 60 s (another claude-orch-tick holds $StatePath); nothing changed" }
+$script:GotLedgerMutex = $false
+try { $script:GotLedgerMutex = $script:LedgerMutex.WaitOne(60000) } catch [System.Threading.AbandonedMutexException] { $script:GotLedgerMutex = $true }
+if (-not $script:GotLedgerMutex) { throw "Ledger busy for 60 s (another claude-orch-tick holds $StatePath); nothing changed" }
+try {
 
 function Get-SafeProp($Obj, [string]$Path) {
     $cur = $Obj
@@ -140,6 +141,21 @@ if ($CloseSession) {
         throw "Session $CloseSession is RUNNING; archiving it would orphan a live worker (Rule K). Stop it first: claude-orch-tick.ps1 -StopSession $CloseSession"
     }
     Assert-NotWaiting $conv 'closing it'
+    if ($CloseTag -eq 'closed-shipped') {
+        $closeLane = [string]$conv.lane
+        $closePipe = ($closeLane -replace '-t[0-9]+[a-z]?(-(claude|gemini))?\z', '')
+        $goalPath = Join-Path $Ops "orchestrator\goals\$closePipe.json"
+        if (Test-Path -LiteralPath $goalPath -PathType Leaf) {
+            $cli = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\effturbocache.mjs'
+            if (Test-Path -LiteralPath $cli -PathType Leaf) {
+                $node = Get-CtNodeExe
+                $gr = Invoke-CtNative $node @($cli, 'check-goal', $goalPath, '--verify', '--strict', '--force') $Ops
+                if ($gr.Exit -ne 0) {
+                    throw "SHIP_LOCKED on $goalPath (exit=$($gr.Exit)): $($gr.Out -join ' | ')"
+                }
+            }
+        }
+    }
     Set-ClaudeArchived $ctx $CloseSession @($CloseTag)
     $rec = Get-SessionRec $state $CloseSession
     Set-SessionRec $state $CloseSession ([ordered]@{
@@ -555,4 +571,8 @@ foreach ($r in $running) { Write-Output "  RUNNING    $($r.Id) | lane=$($r.Lane)
 foreach ($wt in $waiting) { Write-Output "  WAITING    $($wt.Id) | lane=$($wt.Lane) | no HANDOFF.md yet, background run live: $($wt.Runners)" }
 foreach ($e in $toEval)  { Write-Output "  NEEDS_EVAL $($e.Id) | lane=$($e.Lane) | project=$($e.ProjectId) | handoff=$($e.Handoff) | transcript=$($e.Transcript) | result=$($e.Result) | last=$($e.LastMessage)$(if ($e.Background) { " | background_live=$($e.Background)" })" }
 foreach ($p in $paused)  { Write-Output "  PAUSED     $($p.Id) | lane=$($p.Lane) | $($p.Note)" }
+} finally {
+    if ($script:GotLedgerMutex) { try { $script:LedgerMutex.ReleaseMutex() } catch {} }
+    if ($script:LedgerMutex) { try { $script:LedgerMutex.Dispose() } catch {} }
+}
 exit 0

@@ -348,12 +348,17 @@ public static class AgentOpsCtJob {
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, ref EXT info, uint len);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr proc);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateJobObject(IntPtr job, uint code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr h);
     public static IntPtr NewKillOnClose() {
         IntPtr j = CreateJobObject(IntPtr.Zero, null);
         if (j == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
         EXT e = new EXT();
         e.Basic.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if (!SetInformationJobObject(j, 9, ref e, (uint)Marshal.SizeOf(typeof(EXT)))) throw new System.ComponentModel.Win32Exception();
+        if (!SetInformationJobObject(j, 9, ref e, (uint)Marshal.SizeOf(typeof(EXT)))) {
+            int err = Marshal.GetLastWin32Error();
+            CloseHandle(j);
+            throw new System.ComponentModel.Win32Exception(err);
+        }
         return j;
     }
     public static void Assign(IntPtr job, IntPtr proc) { if (!AssignProcessToJobObject(job, proc)) throw new System.ComponentModel.Win32Exception(); }
@@ -1001,7 +1006,7 @@ function Get-CtSafeLeaf([string]$Path) {
     try { return [System.IO.Path]::GetFileName($Path) } catch { return '' }
 }
 
-function Get-CtRunnerWindowEnd($Rec) {
+function Get-CtRunnerWindowEnd($Rec, $Ctx = $null) {
     # Runners belong to a session only while it ran. The end is ALWAYS bounded once it is not alive: exit.txt
     # (normal end), else ended_ticks (written by -StopSession, whose taskkill means exit.txt never comes), else
     # the last write of the files only the host and worker write (a reboot or crash). Never 'open forever':
@@ -1019,6 +1024,15 @@ function Get-CtRunnerWindowEnd($Rec) {
             if (Test-Path -LiteralPath $p -PathType Leaf) { $t = (Get-Item -LiteralPath $p).LastWriteTimeUtc.Ticks; if ($t -gt $end) { $end = $t } }
         }
     }
+    $sid = [string](Get-CtProp $Rec 'id' '')
+    $work = [string](Get-CtProp $Rec 'work' '')
+    if ($null -ne $Ctx -and $sid) {
+        $tr = Get-ClaudeTranscriptPath $Ctx $sid $work
+        if ($tr -and (Test-Path -LiteralPath $tr -PathType Leaf)) {
+            $tt = (Get-Item -LiteralPath $tr).LastWriteTimeUtc.Ticks
+            if ($tt -gt $end) { $end = $tt }
+        }
+    }
     return $end
 }
 
@@ -1033,7 +1047,7 @@ function Get-CtLaneRunners($Ctx, $Rec, [switch]$AnyTime) {
     $lane = [string](Get-CtProp $Rec 'lane' '')
     $lt = [long](Get-CtProp $Rec 'launched_ticks' 0)
     if (-not $lane -or $lane -notmatch '^[A-Za-z0-9._-]+\z' -or $lt -le 0) { return $out }
-    $end = Get-CtRunnerWindowEnd $Rec
+    $end = Get-CtRunnerWindowEnd $Rec $Ctx
     $seen = New-Object 'System.Collections.Generic.HashSet[string]'
     $pf = Join-Path $Ctx.Ops "lanes\$lane\out\pids.txt"
     foreach ($l in ((Read-CtText $pf) -split "`r?`n")) {

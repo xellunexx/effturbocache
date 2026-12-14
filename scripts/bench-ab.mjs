@@ -240,7 +240,8 @@ try {
     readSliceAround(path.join(armOnRepo, "src", "domain", "tax.mjs"), "getTaxRate"),
     readSliceAround(path.join(armOnRepo, "src", "routes", "reports.mjs"), "getRevenueReport"),
     readSliceAround(path.join(armOnRepo, "src", "server.mjs"), "ROUTES"),
-    readSliceAround(path.join(armOnRepo, "test", "integration", "contract-trap.test.mjs"), "ROUTES")
+    readSliceAround(path.join(armOnRepo, "test", "integration", "contract-trap.test.mjs"), "ROUTES"),
+    readSliceAround(path.join(armOnRepo, "test", "integration", "api.test.mjs"), "requestJson")
   ];
   const onBytes = sliceReads.reduce((acc, s) => acc + Buffer.byteLength(s, "utf8"), 0);
 
@@ -350,6 +351,7 @@ try {
   assert.ok(onMetrics.discovery_bytes < offMetrics.discovery_bytes, "Arm B must read fewer bytes");
   assert.ok(onMetrics.test_file_runs < offMetrics.test_file_runs, "Arm B must execute fewer test file runs");
 
+  const totalDelta = pct(offMetrics.total_wall_ms, onMetrics.total_wall_ms);
   console.log("=== EffTurboCache Same-Task Reproducible A/B Benchmark (15 files / 40 baseline tests) ===");
   console.log("| Metric | Arm A (`EFFTURBO_MODE=off`) | Arm B (`EFFTURBO_MODE=on`) | Measured Delta |");
   console.log("|---|---:|---:|---:|");
@@ -358,7 +360,8 @@ try {
   console.log(`| **Pre-Flight Trap Caught** | false (hit surprise fail) | true (${preflightHits[0]}) | **0 surprise fails** |`);
   console.log(`| **Test File Executions** | ${offMetrics.test_file_runs} (3x full suite) | ${onMetrics.test_file_runs} (1 Tier0 + ${onTier1.ran} Tier1 + ${onTier2.ran} Tier2) | **${summary.deltas.test_file_runs_pct}** |`);
   console.log(`| **Test Wall-Clock (ms)** | ${offMetrics.test_wall_ms} ms | ${onMetrics.test_wall_ms} ms | ${summary.deltas.test_wall_ms_pct} |`);
-  console.log(`| **Independent Ship & Hygiene Gates** | unverified | check-goal --verify + proc-audit CLEAN | PASS |`);
+  console.log(`| **End-to-End Script Wall (ms)** | ${offMetrics.total_wall_ms} ms | ${onMetrics.total_wall_ms} ms | ${totalDelta} *(incl. codemap/proc-audit/check-goal)* |`);
+  console.log(`| **Independent Ship & Hygiene Gates** | unverified | check-goal --verify --strict + proc-audit CLEAN | PASS |`);
   console.log("BENCH-AB PASS");
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

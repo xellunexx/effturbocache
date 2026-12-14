@@ -36,28 +36,57 @@ def sha_file(p: Path, memo: dict) -> str:
 
 def build_module_index(root: Path) -> dict[str, set[Path]]:
     idx: dict[str, set[Path]] = {}
+    search_bases = [root]
+    src_root = root / "src"
+    if src_root.is_dir():
+        search_bases.append(src_root)
     for p in root.rglob("*.py"):
         parts = set(p.parts)
         if parts & {".venv", "venv", "__pycache__", ".git", "node_modules", "build", "dist"}:
             continue
         resolved = p.resolve()
-        rel = p.relative_to(root).with_suffix("")
-        mod = ".".join(rel.parts)
-        if mod.endswith(".__init__"):
-            mod = mod[:-9]
-        idx.setdefault(mod, set()).add(resolved)
-        if len(rel.parts) > 1:
-            idx.setdefault(rel.parts[-1], set()).add(resolved)
+        for base in search_bases:
+            try:
+                rel = p.relative_to(base).with_suffix("")
+            except ValueError:
+                continue
+            mod = ".".join(rel.parts)
+            if mod.endswith(".__init__"):
+                mod = mod[:-9]
+            if mod:
+                idx.setdefault(mod, set()).add(resolved)
+            if len(rel.parts) > 1:
+                idx.setdefault(rel.parts[-1], set()).add(resolved)
     return idx
 
 
-def direct_imports(py_file: Path, mod_index: dict[str, set[Path]]) -> set[Path]:
+def direct_imports(py_file: Path, mod_index: dict[str, set[Path]], root: Path) -> set[Path]:
     deps: set[Path] = set()
     try:
         tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
     except SyntaxError:
         return deps
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and getattr(node, "level", 0) > 0:
+            base_dir = py_file.parent
+            for _ in range(node.level - 1):
+                base_dir = base_dir.parent
+            if node.module:
+                target_base = base_dir / node.module.replace(".", "/")
+                for cand in (target_base.with_suffix(".py"), target_base / "__init__.py"):
+                    if cand.is_file():
+                        deps.add(cand.resolve())
+            for a in node.names:
+                if a.name == "*":
+                    continue
+                target_sub = base_dir / a.name
+                for cand in (target_sub.with_suffix(".py"), target_sub / "__init__.py"):
+                    if cand.is_file():
+                        deps.add(cand.resolve())
+            init_py = base_dir / "__init__.py"
+            if init_py.is_file():
+                deps.add(init_py.resolve())
+            continue
         names = []
         if isinstance(node, ast.Import):
             names = [a.name for a in node.names]
@@ -73,7 +102,7 @@ def direct_imports(py_file: Path, mod_index: dict[str, set[Path]]) -> set[Path]:
     return deps
 
 
-def closure(entry: Path, mod_index: dict, direct_memo: dict) -> list:
+def closure(entry: Path, mod_index: dict, direct_memo: dict, root: Path) -> list:
     visited = set()
     stack = [entry.resolve()]
     while stack:
@@ -82,7 +111,7 @@ def closure(entry: Path, mod_index: dict, direct_memo: dict) -> list:
             continue
         visited.add(cur)
         if cur not in direct_memo:
-            direct_memo[cur] = direct_imports(cur, mod_index)
+            direct_memo[cur] = direct_imports(cur, mod_index, root)
         for nxt in direct_memo[cur]:
             if nxt not in visited:
                 stack.append(nxt)
@@ -92,17 +121,29 @@ def closure(entry: Path, mod_index: dict, direct_memo: dict) -> list:
 def git_changed(root: Path) -> tuple[bool, set[str]]:
     changed: set[str] = set()
     try:
-        out = subprocess.check_output(["git", "status", "--porcelain"], cwd=str(root), text=True)
+        out = subprocess.check_output(["git", "status", "--porcelain", "-uall"], cwd=str(root), text=True)
         for line in out.splitlines():
             if len(line) < 4:
                 continue
-            rel = line[3:].strip().split(" -> ")[-1].strip().strip('"')
-            p = (root / rel).resolve()
-            if p.is_file():
-                changed.add(norm(p))
+            body = line[3:].strip()
+            parts = body.split(" -> ") if " -> " in body else [body]
+            for raw in parts:
+                rel = raw.strip().strip('"')
+                if rel:
+                    changed.add(norm((root / rel).resolve()))
         return True, changed
     except Exception:
         return False, set()
+
+
+def discover_hub_files(root: Path, test_root: Path) -> list[Path]:
+    hubs: list[Path] = []
+    for cand in [root / "pyproject.toml", root / "pytest.ini", root / "requirements.txt", root / "setup.cfg", root / "conftest.py", test_root / "conftest.py"]:
+        if cand.is_file():
+            r = cand.resolve()
+            if r not in hubs:
+                hubs.append(r)
+    return sorted(hubs, key=norm)
 
 
 def main() -> int:
@@ -115,13 +156,14 @@ def main() -> int:
     test_root = root / os.environ.get("TURBO_TEST_DIR", "tests")
     if not test_root.exists():
         test_root = root
-    test_files = sorted(
-        p.resolve()
-        for p in test_root.rglob("test_*.py")
-        if not (set(p.parts) & {".venv", "venv", "__pycache__", ".git"})
-    )
+    found: set[Path] = set()
+    for pat in ("test_*.py", "*_test.py"):
+        for p in test_root.rglob(pat):
+            if not (set(p.parts) & {".venv", "venv", "__pycache__", ".git"}):
+                found.add(p.resolve())
+    test_files = sorted(found, key=norm)
     if not test_files:
-        print("PYTEST-WARM: no test_*.py files found", file=sys.stderr)
+        print("PYTEST-WARM: no test_*.py or *_test.py files found", file=sys.stderr)
         return 1
 
     cache_key = hashlib.sha1(norm(root).encode()).hexdigest()[:12]
@@ -134,6 +176,7 @@ def main() -> int:
             prev_cache = {}
 
     mod_index = build_module_index(root)
+    hub_files = discover_hub_files(root, test_root)
     sha_memo, direct_memo = {}, {}
     if impacted:
         git_ok, changed_set = git_changed(root)
@@ -147,8 +190,10 @@ def main() -> int:
     skipped = 0
     for tf in test_files:
         rel = str(tf.relative_to(root)).replace("\\", "/")
-        deps = closure(tf, mod_index, direct_memo)
+        deps = closure(tf, mod_index, direct_memo, root)
         h = hashlib.sha256(sys.version.encode())
+        for hf in hub_files:
+            h.update(f"hub:{norm(hf)}:{sha_file(hf, sha_memo)}\n".encode())
         for d in deps:
             h.update(f"{norm(d)}:{sha_file(d, sha_memo)}\n".encode())
         ch = h.hexdigest()[:24]

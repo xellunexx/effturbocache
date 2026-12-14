@@ -27,6 +27,7 @@ try {
         }
     }
     $argLine = ConvertTo-CtArgLine @($s.args)
+    Initialize-CtJobType   # pre-compile C# Job helper BEFORE Start-Process (eliminates cold Add-Type race)
     $proc = Start-Process -FilePath ([string]$s.exe) -ArgumentList $argLine -WorkingDirectory ([string]$s.cwd) `
         -RedirectStandardInput ([string]$s.stdin) -RedirectStandardOutput ([string]$s.stdout) `
         -RedirectStandardError ([string]$s.stderr) -NoNewWindow -PassThru
@@ -36,17 +37,31 @@ try {
         $null = New-CtKillOnCloseJob $proc
     } catch {
         $jobErr = $_.Exception.Message
-        $killOk = $false
-        for ($a = 0; $a -lt 2; $a++) {
-            if ($proc.HasExited) { $killOk = $true; break }
-            $null = Invoke-CtTaskkill $proc.Id
-            if ($proc.WaitForExit(5000)) { $killOk = $true; break }
+        if ($proc.HasExited -and $env:AGENTOPS_FAULT_JOB_FAIL -ne '1') {
+            $jobNote = 'job=fast-exit'
+        } else {
+            $killOk = $false
+            for ($a = 0; $a -lt 2; $a++) {
+                if ($proc.HasExited) { $killOk = $true; break }
+                $null = Invoke-CtTaskkill $proc.Id
+                if ($proc.WaitForExit(5000)) { $killOk = $true; break }
+            }
+            $killState = if ($killOk -or $proc.HasExited) { 'child_killed=true' } else { 'child_killed=FALSE_STILL_ALIVE' }
+            throw "fail-closed: kill-on-close job failed ($jobErr); $killState; launch aborted"
         }
-        $killState = if ($killOk -or $proc.HasExited) { 'child_killed=true' } else { 'child_killed=FALSE_STILL_ALIVE' }
-        throw "fail-closed: kill-on-close job failed ($jobErr); $killState; launch aborted"
     }
     Write-CtJson (Join-Path $sessDir 'worker.json') ([ordered]@{ pid = $proc.Id; start_ticks = (Get-CtStartTicks $proc.Id); note = $jobNote })
-    $proc.WaitForExit()
+    $timeoutMin = [double](Get-CtProp $s 'timeout_minutes' 0)
+    if ($timeoutMin -gt 0) {
+        if (-not $proc.WaitForExit([int]([math]::Max(1, $timeoutMin * 60 * 1000)))) {
+            $null = Invoke-CtTaskkill $proc.Id
+            $null = $proc.WaitForExit(5000)
+            Write-CtText $exitFile ("exit=124`r`nhost_error=worker timeout (${timeoutMin}m)`r`n")
+            exit 124
+        }
+    } else {
+        $proc.WaitForExit()
+    }
     Write-CtText $exitFile ("exit=" + $proc.ExitCode + "`r`n")
     exit 0
 } catch {

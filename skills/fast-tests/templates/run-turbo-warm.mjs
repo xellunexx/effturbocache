@@ -28,46 +28,64 @@ function normAbs(p) {
 
 function shaFile(absPath) {
   if (fileHashCache.has(absPath)) return fileHashCache.get(absPath);
-  const h = createHash('sha256').update(fs.readFileSync(absPath)).digest('hex').slice(0, 16);
+  let h;
+  try {
+    h = createHash('sha256').update(fs.readFileSync(absPath)).digest('hex').slice(0, 16);
+  } catch {
+    h = 'missing';
+  }
   fileHashCache.set(absPath, h);
   return h;
 }
 
 function resolveLocal(fromFile, spec) {
-  if (!spec.startsWith('.')) return null;
-  const base = path.resolve(path.dirname(fromFile), spec);
-  const candidates = [base, `${base}.mjs`, `${base}.js`, `${base}.cjs`, `${base}.ts`, `${base}.json`, path.join(base, 'index.mjs'), path.join(base, 'index.js')];
+  const clean = spec.split(/[?#]/)[0];
+  if (!clean.startsWith('.')) return null;
+  const base = path.resolve(path.dirname(fromFile), clean);
+  const candidates = [base, `${base}.mjs`, `${base}.js`, `${base}.cjs`, `${base}.ts`, `${base}.tsx`, `${base}.jsx`, `${base}.json`, path.join(base, 'index.mjs'), path.join(base, 'index.js'), path.join(base, 'index.ts')];
   for (const c of candidates) {
     if (fs.existsSync(c) && fs.statSync(c).isFile()) return c;
   }
-  return null;
+  return base; // retain missing target path so deleted modules still invalidate & match git status
 }
 
 function collectDeps(entryAbs, visited = new Set()) {
   if (visited.has(entryAbs)) return visited;
   visited.add(entryAbs);
   if (depGraphCache.has(entryAbs)) {
-    for (const d of depGraphCache.get(entryAbs)) visited.add(d);
+    for (const d of depGraphCache.get(entryAbs)) collectDeps(d, visited);
     return visited;
   }
-  const src = fs.readFileSync(entryAbs, 'utf8');
   const direct = new Set();
-  const re = /(?:from\s+|import\s*\(|require\s*\()\s*['"]([^'"]+)['"]/g;
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    const target = resolveLocal(entryAbs, m[1]);
-    if (target) {
-      direct.add(target);
-      collectDeps(target, visited);
+  if (fs.existsSync(entryAbs) && fs.statSync(entryAbs).isFile()) {
+    const src = fs.readFileSync(entryAbs, 'utf8');
+    const re = /(?:from\s+|import\s*\(|import\s+|require\s*\()\s*['"]([^'"]+)['"]/g;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      const target = resolveLocal(entryAbs, m[1]);
+      if (target) {
+        direct.add(target);
+        collectDeps(target, visited);
+      }
     }
   }
   depGraphCache.set(entryAbs, direct);
   return visited;
 }
 
-function closureHash(absTest, depsArr) {
+function existingHubFiles() {
+  const out = [];
+  for (const name of ['package.json', 'package-lock.json', 'tsconfig.json']) {
+    const p = path.join(repoRoot, name);
+    if (fs.existsSync(p) && fs.statSync(p).isFile()) out.push(p);
+  }
+  return out;
+}
+
+function closureHash(absTest, depsArr, hubFiles) {
   const h = createHash('sha256');
   h.update(process.version);
+  for (const hf of hubFiles) h.update(`hub:${hf}:${shaFile(hf)}\n`);
   for (const d of depsArr) h.update(`${d}:${shaFile(d)}\n`);
   return h.digest('hex').slice(0, 24);
 }
@@ -75,14 +93,19 @@ function closureHash(absTest, depsArr) {
 function getChangedAbsSet() {
   const changed = new Set();
   try {
-    const out = execFileSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8', windowsHide: true });
+    const out = execFileSync('git', ['status', '--porcelain', '-uall'], { cwd: repoRoot, encoding: 'utf8', windowsHide: true });
     for (const line of out.split(/\r?\n/)) {
       if (line.length < 4) continue;
-      let rel = line.slice(3).trim();
-      if (rel.includes(' -> ')) rel = rel.split(' -> ').pop().trim();
-      rel = rel.replace(/^"|"$/g, '');
-      const abs = path.resolve(repoRoot, rel);
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) changed.add(normAbs(abs));
+      const body = line.slice(3).trim();
+      const parts = body.includes(' -> ') ? body.split(' -> ') : [body];
+      for (const raw of parts) {
+        const rel = raw.trim().replace(/^"|"$/g, '');
+        if (!rel) continue;
+        const abs = path.resolve(repoRoot, rel);
+        changed.add(normAbs(abs));
+        const noExt = abs.replace(/\.(mjs|js|cjs|ts|tsx|jsx)$/i, '');
+        if (noExt !== abs) changed.add(normAbs(noExt));
+      }
     }
     return { ok: true, changed };
   } catch {
@@ -91,6 +114,7 @@ function getChangedAbsSet() {
 }
 
 function findTestFiles(dir, acc = []) {
+  if (!fs.existsSync(dir)) return acc;
   const skip = new Set(['node_modules', '.git', 'dist', 'build', '.venv', 'venv']);
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
     if (skip.has(ent.name)) continue;
@@ -102,6 +126,7 @@ function findTestFiles(dir, acc = []) {
 }
 
 const allFiles = findTestFiles(testDir).sort();
+const hubFiles = existingHubFiles();
 
 let prevCache = {};
 if (!forceFull && fs.existsSync(cachePath)) {
@@ -121,7 +146,7 @@ let skipped = 0;
 for (const abs of allFiles) {
   const rel = path.relative(repoRoot, abs).replace(/\\/g, '/');
   const depsArr = Array.from(collectDeps(abs)).sort();
-  const ch = closureHash(abs, depsArr);
+  const ch = closureHash(abs, depsArr, hubFiles);
   currentHashes[rel] = ch;
 
   if (impactedOnly) {

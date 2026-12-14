@@ -9,7 +9,7 @@ A **cross-platform portable utility layer** (Node >= 18 CLI, regex navigation co
 ```bash
 git clone https://github.com/xellunexx/effturbocache.git
 cd effturbocache
-npm test          # 13/13 portable assertions (Windows / macOS / Linux)
+npm test          # 15/15 portable assertions (Windows / macOS / Linux)
 npm run bench     # reproducible micro-benchmark (codemap, check-goal, FTS5 recall)
 npm run bench:ab  # reproducible same-task A/B run (EFFTURBO_MODE=off vs on on 15 files / 40 tests)
 ```
@@ -48,8 +48,9 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\verify\cla
 
 ### 3. Session Orchestrator & `GOAL.json` Ship-Lock (`scripts/orch-tick.ps1`, `bin/effturbocache.mjs`)
 - **`GOAL.json` (`orchestrator/goals/SCHEMA.md`):** Splits worker execution from closeout verification with explicit `machine` (`verify_cmd`), `declared` (text-only), and externally receipted `waived` tracking:
-  - `effturbocache check-goal <path> [--verify] [--strict]`: exits `0` on `GOAL_MET`, `2` on `SHIP_LOCKED` (rejects empty evidence, duplicate REQ IDs, and `--strict` declaration-only claims lacking `verify_cmd`), and **`3` on `SHIP_LOCK_BYPASSED`** when `EFFTURBO_MODE=off` (pass `--allow-bypass` to opt into `0`).
-  - **External waiver receipts (`effturbocache waive`):** Self-declaring `"WAIVED_BY_OPERATOR"` inside `GOAL.json` fails closed (`WAIVER_UNVERIFIED`, exit `2`). Only an external receipt stored under `${EFFTURBO_HOME}/waivers/` bound to `pipeline`, `req_id`, requirement SHA-256, and optional `EFFTURBO_WAIVER_SECRET` HMAC satisfies a waived item.
+  - `effturbocache check-goal <path> [--verify] [--strict] [--require-seal]`: exits `0` on `GOAL_MET`, `2` on `SHIP_LOCKED` (rejects empty evidence, case-variant duplicate REQ IDs, shell metacharacters / CWD hijacking in `verify_cmd`, and `--strict` declaration-only claims lacking `verify_cmd`), and **`3` on `SHIP_LOCK_BYPASSED`** when `EFFTURBO_MODE=off` (ignored in `--strict`; pass `--allow-bypass` to opt into `0`).
+  - **Operator-sealed manifests (`effturbocache seal-goal`):** Writes a goal manifest (`goal_sha256` + optional `EFFTURBO_WAIVER_SECRET` HMAC) outside the workspace so tampering with `verify_cmd` or deleting requirements fails closed (`GOAL_MANIFEST_MISMATCH`).
+  - **External waiver receipts (`effturbocache waive`):** Self-declaring `"WAIVED_BY_OPERATOR"` inside `GOAL.json` fails closed (`WAIVER_UNVERIFIED`, exit `2`). Only an external receipt stored under `${EFFTURBO_HOME}/waivers/` bound to `pipeline`, `req_id`, requirement SHA-256, and `EFFTURBO_WAIVER_SECRET` HMAC (required under `--strict` or if signed) satisfies a waived item.
 - **`orch-tick.ps1` & Claude Mirror (`scripts/claude-orch-*.ps1`):** Heartbeat polling, idle-worker stall detection (`-StallMinutes`), self-rotation caps (`-AutoRotateSelf`), WMI job-object worker containment, and `dontAsk` single-wrapper evaluator sandboxing (`orchestrator/claude-mirror.json`). `orchestrator/sidecar.json` is provided as a template (`<OPS_ROOT>`, `<WORKSPACE_ROOT>`, `<OPERATOR>`).
 
 ### 4. Process Hygiene Policy (`Rule K` — `rules/process-hygiene.md`, `effturbocache proc-audit`)
@@ -85,15 +86,16 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\verify\cla
 
 | Metric | Arm A (`EFFTURBO_MODE=off`) | Arm B (`EFFTURBO_MODE=on`) | Measured Delta |
 |---|---:|---:|---:|
-| **Discovery Reads (files)** | `25` | `5` | **`-80.0%`** |
-| **Discovery Read Size** | `24,788 B` (`~6,197` est. bytes/4) | `5,491 B` (`~1,373` est. bytes/4) | **`-77.8%`** |
+| **Discovery Reads (files)** | `25` | `6` | **`-76.0%`** |
+| **Discovery Read Size** | `24,788 B` (`~6,197` est. bytes/4) | `6,353 B` (`~1,589` est. bytes/4) | **`-74.4%`** |
 | **Pre-Flight Trap Caught** | `false` (`1` surprise test fail) | `true` (`contract-trap.test.mjs`) | **`0` surprise fails** |
 | **Test File Executions** | `30` (`3x` full suite) | `16` (`1` Tier 0 + `5` Tier 1 + `10` Tier 2) | **`-46.7%`** |
-| **Test Wall-Clock (ms)** | `1,178.6 ms` | `1,189.4 ms` | `+0.9%` *(suite <1.2s; closure overhead breaks even only on larger suites)* |
+| **Test Wall-Clock (ms)** | `1,003.4 ms` | `896.6 ms` | `-10.6%` *(noise on small suite)* |
+| **End-to-End Script Wall (ms)** | `1,069.6 ms` | `3,103.8 ms` | `+190.2%` *(incl. codemap/proc-audit/check-goal)* |
 | **Ship & Hygiene Gates** | unverified | `check-goal --verify --strict` + `proc-audit CLEAN` | **PASS** |
 
 - **Additional reproducible checks:**
-  - `npm test`: `13/13` cross-platform assertions (`doctor`, `codemap` + truncation warning, `check-goal --verify`, `proc-audit` `pid:start` baseline/diff + PID-reuse guard, `rig-mem` privacy boundary + Ollama mock, `npm pack`, `toggle on/off/status` with `exit 3` bypass gate, `bench:ab`, `bench:ab:live --dry-run`, `ui-smoke` traversal/sibling-prefix/symlink checks, `check-goal` corrupt/duplicate-ID fault injection, and external waiver + `--strict` ship-lock enforcement).
+  - `npm test`: `15/15` cross-platform assertions (`doctor`, `codemap`, `check-goal --verify`, `proc-audit` `pid:start` + PID-reuse guard, `rig-mem` privacy boundary + Ollama mock, `npm pack`, `toggle on/off/status` with `exit 3` bypass, `bench:ab`, `bench:ab:live --dry-run`, `ui-smoke` traversal/sibling-prefix/symlink checks, corrupt/duplicate-ID fault injection, external waivers + `--strict`, Worker-1 security regressions `seal-goal`/`shell:false`/CWD hijack, and Worker-4 warm-cache depth-3/delete/nested-dir/hub soundness).
   - `npm run bench`: `codemap` (`~106–155 ms`), `check-goal` (`~42–63 ms`), `rig-mem` FTS5 recall (`0.40 ms` median over stdio RPC on 100 rows).
   - `verify/briefs-v5-selftest/run-selftest.ps1`: `22/22` passing cases on Windows PowerShell 5.1.
   - `briefs/semantic-review/tests/run-semantic-tests.ps1`: semantic gate preflight suite on Windows PowerShell 5.1.

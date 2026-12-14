@@ -1,7 +1,7 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('tick', 'close', 'pause', 'stop', 'launch', 'gate-canon', 'gate-semantic', 'git-status', 'git-commit', 'codemap', 'ambush')]
+    [ValidateSet('tick', 'close', 'pause', 'stop', 'launch', 'gate-canon', 'gate-semantic', 'git-status', 'git-commit', 'codemap', 'ambush', 'check-goal')]
     [string]$Action,
     [string]$Session = '',
     [ValidatePattern('^[a-z][a-z0-9-]{1,39}\z')][string]$Tag = 'closed-done',
@@ -11,7 +11,8 @@ param(
     [ValidateSet('pro', 'opus')][string]$Model = 'pro',
     [ValidateSet('preflight', 'receipt')][string]$Mode = 'preflight',
     [string]$Lane = '',
-    [string]$Message = ''
+    [string]$Message = '',
+    [string]$Pipeline = ''
 )
 # claude-orch-evalcmd.ps1 - the ONLY command the headless Claude mirror evaluator may run (its single allow rule).
 # A fixed surface over the tick, the two gates and git, so worker-written text that steers the evaluator cannot
@@ -270,6 +271,18 @@ switch ($Action) {
         $st = Resolve-StageWork $hb.H.Lane
         $am = Invoke-Ambush $st $b
         exit $am.R.Exit
+    }
+    'check-goal' {
+        if ($Pipeline -cnotmatch '^[a-z0-9][a-z0-9._-]{0,63}\z') { Stop-Refused '-Pipeline must be a plain lowercase pipeline slug' }
+        $goalF = Join-Path $Ops "orchestrator\goals\$Pipeline.json"
+        if (-not (Test-Path -LiteralPath $goalF -PathType Leaf)) { Stop-Refused "goal file not found: $goalF" }
+        $node = $null
+        try { $node = Get-CtNodeExe } catch { Stop-Refused $_.Exception.Message }
+        $cli = Join-Path $Ops 'bin\effturbocache.mjs'
+        if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) { Stop-Refused "CLI missing: $cli" }
+        $r = Invoke-CtNative $node @($cli, 'check-goal', $goalF, '--verify', '--strict', '--force') $Ops
+        Write-NativeResult $r
+        exit $r.Exit
     }
     'git-status' {
         $id = Resolve-LaneWork $Lane

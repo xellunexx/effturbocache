@@ -465,9 +465,11 @@ try {
   // 13. Adversarial Ship-Lock trust tests (self-waiver blocked, external SHA/HMAC waiver, --verify --strict)
   {
     const waiverHome = path.join(tmpDir, "waiver-home");
+    const advWork = path.join(tmpDir, "adv-work");
+    fs.mkdirSync(advWork, { recursive: true });
     const secret = "test-operator-secret-99";
     const wEnv = { EFFTURBO_HOME: waiverHome, EFFTURBO_WAIVER_SECRET: secret };
-    const advGoalPath = path.join(tmpDir, "adversarial.goal.json");
+    const advGoalPath = path.join(advWork, "adversarial.goal.json");
     const advGoal = {
       schema: "agentops-goal/1",
       pipeline: "adv-pipe",
@@ -542,6 +544,185 @@ try {
     assert.match(tampered.stdout, /WAIVER_HASH_MISMATCH/);
 
     pass("adversarial ship-lock waiver receipts & --strict verification");
+  }
+
+  // 14. Worker-1 security regressions: seal-goal, shell:false verify_cmd, CWD hijack, case dups, null JSON, flag order
+  {
+    const secHome = path.join(tmpDir, "sec-home");
+    const secWork = path.join(tmpDir, "sec-work");
+    fs.mkdirSync(secWork, { recursive: true });
+    const secEnv = { EFFTURBO_HOME: secHome, EFFTURBO_WAIVER_SECRET: "seal-secret-42" };
+    const sealGoalPath = path.join(secWork, "sealed.goal.json");
+    const baseGoal = {
+      schema: "agentops-goal/1",
+      pipeline: "sec-pipe",
+      requirements: [
+        {
+          id: "REQ-01",
+          title: "Real test",
+          acceptance_check: "Passes",
+          status: "VERIFIED",
+          evidence: "ok",
+          verify_cmd: `"${process.execPath}" -e "process.exit(0)"`
+        },
+        {
+          id: "REQ-02",
+          title: "Waived item",
+          acceptance_check: "Approved",
+          status: "WAIVED_BY_OPERATOR",
+          evidence: ""
+        }
+      ]
+    };
+    fs.writeFileSync(sealGoalPath, JSON.stringify(baseGoal, null, 2) + "\n", "utf8");
+
+    // Unsealed fails under --require-seal
+    assert.equal(runCli(["check-goal", "--verify", "--strict", "--require-seal", sealGoalPath], secEnv).status, 2);
+
+    // Seal goal + waive REQ-02 -> passes even with flags BEFORE positional arg and MODE=off
+    assert.equal(runCli(["seal-goal", sealGoalPath], secEnv).status, 0);
+    assert.equal(runCli(["waive", sealGoalPath, "--req", "REQ-02", "--operator", "xel", "--reason", "ok"], secEnv).status, 0);
+    const sealedPass = runCli(["check-goal", "--verify", "--strict", "--require-seal", sealGoalPath], { ...secEnv, EFFTURBO_MODE: "off" });
+    assert.equal(sealedPass.status, 0, sealedPass.stdout + sealedPass.stderr);
+
+    // Signed receipt rejected if secret is dropped (WAIVER_SECRET_REQUIRED)
+    const noSecret = runCli(["check-goal", "--verify", sealGoalPath], { EFFTURBO_HOME: secHome });
+    assert.equal(noSecret.status, 2);
+    assert.match(noSecret.stdout + noSecret.stderr, /GOAL_SECRET_REQUIRED|WAIVER_SECRET_REQUIRED/);
+
+    // Workspace-local --waiver-dir rejected under --strict
+    const localWaiver = runCli(["check-goal", "--strict", "--waiver-dir", path.join(secWork, "w"), sealGoalPath], secEnv);
+    assert.equal(localWaiver.status, 2);
+    assert.match(localWaiver.stderr, /WAIVER_DIR_UNTRUSTED/);
+
+    // Forged verify_cmd / deleted REQ caught by seal manifest
+    const forged = JSON.parse(JSON.stringify(baseGoal));
+    forged.requirements[0].verify_cmd = `"${process.execPath}" -e "process.exit(0)"`;
+    forged.requirements.pop();
+    const forgedPath = path.join(secWork, "forged.goal.json");
+    fs.writeFileSync(forgedPath, JSON.stringify(forged, null, 2) + "\n", "utf8");
+    const forgedRes = runCli(["check-goal", "--verify", "--strict", forgedPath], secEnv);
+    assert.equal(forgedRes.status, 2);
+    assert.match(forgedRes.stderr, /GOAL_MANIFEST_MISMATCH/);
+
+    // Shell chaining injection & Windows CWD hijack blocked
+    const injGoal = path.join(secWork, "inj.goal.json");
+    fs.writeFileSync(injGoal, JSON.stringify({
+      schema: "agentops-goal/1",
+      pipeline: "inj-pipe",
+      requirements: [{ id: "REQ-01", title: "Inj", acceptance_check: "x", status: "VERIFIED", evidence: "ok", verify_cmd: "node -v & echo pwned" }]
+    }), "utf8");
+    const injRes = runCli(["check-goal", "--verify", "--strict", injGoal], secEnv);
+    assert.equal(injRes.status, 2);
+    assert.match(injRes.stdout, /VERIFY_CMD_UNSAFE_SHELL/);
+
+    const hijackExe = path.join(secWork, "definitelynotonpath999.cmd");
+    fs.writeFileSync(hijackExe, "@echo HIJACKED\r\n@exit /b 0\r\n", "utf8");
+    const hijackGoal = path.join(secWork, "hijack.goal.json");
+    fs.writeFileSync(hijackGoal, JSON.stringify({
+      schema: "agentops-goal/1",
+      pipeline: "hijack-pipe",
+      requirements: [{ id: "REQ-01", title: "Hijack", acceptance_check: "x", status: "VERIFIED", evidence: "ok", verify_cmd: "definitelynotonpath999" }]
+    }), "utf8");
+    const hijackRes = runCli(["check-goal", "--verify", "--strict", hijackGoal], secEnv);
+    assert.equal(hijackRes.status, 2);
+    assert.match(hijackRes.stdout, /VERIFY_CMD_NOT_FOUND/);
+
+    // Case-variant duplicate REQ ID & JSON null & object evidence
+    const caseGoal = path.join(secWork, "case.goal.json");
+    fs.writeFileSync(caseGoal, JSON.stringify({
+      schema: "agentops-goal/1",
+      pipeline: "case-pipe",
+      requirements: [
+        { id: "REQ-01", title: "A", acceptance_check: "x", status: "VERIFIED", evidence: "ok" },
+        { id: "req-01", title: "B", acceptance_check: "y", status: "VERIFIED", evidence: {} }
+      ]
+    }), "utf8");
+    const caseRes = runCli(["check-goal", caseGoal], secEnv);
+    assert.equal(caseRes.status, 2);
+    assert.match(caseRes.stdout, /DUPLICATE_REQ_ID/);
+
+    const nullGoal = path.join(secWork, "null.goal.json");
+    fs.writeFileSync(nullGoal, "null", "utf8");
+    const nullRes = runCli(["check-goal", nullGoal], secEnv);
+    assert.equal(nullRes.status, 2);
+    assert.match(nullRes.stderr, /GOAL SCHEMA ERROR/);
+
+    pass("security regressions: seal-goal, shell:false verify_cmd, CWD hijack, case dups, null JSON");
+  }
+
+  // 15. Worker-4 cache soundness: depth-3 shared transitive deps, side-effect import, delete, git mv, untracked subdir, hub warm invalidation
+  {
+    const repo = path.join(tmpDir, "turbo-soundness");
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "test"), { recursive: true });
+    fs.mkdirSync(path.join(repo, "tools"), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, "skills", "fast-tests", "templates", "run-turbo-warm.mjs"), path.join(repo, "tools", "run-turbo-warm.mjs"));
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "turbo-soundness", type: "module" }) + "\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src", "deep.mjs"), "export const DEEP = 1;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src", "leaf.mjs"), "import { DEEP } from './deep.mjs'; export const LEAF = DEEP;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src", "mid.mjs"), "import { LEAF } from './leaf.mjs'; export const MID = LEAF;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "src", "side.mjs"), "globalThis.__SIDE = 42;\n", "utf8");
+    fs.writeFileSync(path.join(repo, "test", "a.test.mjs"), "import test from 'node:test'; import assert from 'node:assert/strict'; import { MID } from '../src/mid.mjs'; import '../src/side.mjs'; test('a', () => { assert.equal(MID, 1); assert.equal(globalThis.__SIDE, 42); });\n", "utf8");
+    fs.writeFileSync(path.join(repo, "test", "b.test.mjs"), "import test from 'node:test'; import assert from 'node:assert/strict'; import { MID } from '../src/mid.mjs'; test('b', () => assert.equal(MID, 1));\n", "utf8");
+
+    const g = (a) => spawnSync("git", a, { cwd: repo, encoding: "utf8", windowsHide: true });
+    assert.equal(g(["init", "-q", "-b", "main"]).status, 0);
+    g(["config", "user.name", "test"]);
+    g(["config", "user.email", "test@example.invalid"]);
+    assert.equal(g(["add", "."]).status, 0);
+    assert.equal(g(["commit", "-q", "-m", "init"]).status, 0);
+
+    const cacheF = path.join(tmpDir, "turbo-soundness-cache.json");
+    const runT = (tArgs = []) => spawnSync(process.execPath, ["tools/run-turbo-warm.mjs", ...tArgs], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, TURBO_CACHE_FILE: cacheF }
+    });
+
+    assert.equal(runT(["--full"]).status, 0);
+
+    // Edit depth-3 shared transitive dep -> BOTH a and b must re-run & fail in --impacted and warm
+    fs.writeFileSync(path.join(repo, "src", "deep.mjs"), "export const DEEP = 999;\n", "utf8");
+    const rDeepImp = runT(["--impacted"]);
+    assert.equal(rDeepImp.status, 1);
+    assert.match(rDeepImp.stdout, /ran=2/);
+    const rDeepWarm = runT([]);
+    assert.equal(rDeepWarm.status, 1);
+    assert.match(rDeepWarm.stdout, /ran=2/);
+
+    // Restore deep.mjs, re-warm, then break side-effect import -> must select a.test.mjs & fail
+    fs.writeFileSync(path.join(repo, "src", "deep.mjs"), "export const DEEP = 1;\n", "utf8");
+    assert.equal(runT(["--full"]).status, 0);
+    fs.writeFileSync(path.join(repo, "src", "side.mjs"), "globalThis.__SIDE = 0;\n", "utf8");
+    const rSide = runT(["--impacted"]);
+    assert.equal(rSide.status, 1);
+    assert.match(rSide.stdout, /ran=1/);
+
+    // Delete side.mjs -> --impacted must still select a.test.mjs and fail (no ran=0 false green)
+    fs.unlinkSync(path.join(repo, "src", "side.mjs"));
+    const rDel = runT(["--impacted"]);
+    assert.equal(rDel.status, 1);
+    assert.match(rDel.stdout, /ran=1/);
+
+    // Restore clean repo and warm, then test new nested untracked dir test/sub/new.test.mjs + hub edit in warm
+    g(["checkout", "--", "."]);
+    assert.equal(runT(["--full"]).status, 0);
+    fs.mkdirSync(path.join(repo, "test", "nested"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "test", "nested", "new.test.mjs"), "import test from 'node:test'; import assert from 'node:assert/strict'; test('fail', () => assert.fail('caught'));\n", "utf8");
+    const rNewDir = runT(["--impacted"]);
+    assert.equal(rNewDir.status, 1);
+    assert.match(rNewDir.stdout, /ran=1/);
+    fs.rmSync(path.join(repo, "test", "nested"), { recursive: true, force: true });
+
+    // Edit package.json in default warm mode -> must invalidate ALL tests (ran=2, skipped=0), never cache-hit!
+    fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({ name: "turbo-soundness", type: "commonjs", version: "1.0.1" }) + "\n", "utf8");
+    const rHubWarm = runT([]);
+    assert.equal(rHubWarm.status, 0, rHubWarm.stdout + rHubWarm.stderr);
+    assert.match(rHubWarm.stdout, /ran=2/);
+    assert.match(rHubWarm.stdout, /skipped=0/);
+
+    pass("warm-cache soundness: depth-3 shared deps, side-effect import, delete, nested dir, hub invalidation");
   }
 
   console.log(`PORTABLE TESTS PASS | ${passed}/${passed} assertions passed`);

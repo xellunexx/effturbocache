@@ -90,9 +90,11 @@ function scanFile(file) {
       if (m && !/^(?:if|for|while|switch|catch|constructor)$/.test(m[1])) symbols.push(`.${m[1]}@${lineNo}`);
       m = ln.match(/^\s*(?:app|router|r)\.(get|post|put|patch|delete)\(\s*['"`]([^'"`]+)['"`]/i);
       if (m) routes.push(`${m[1].toUpperCase()} ${m[2]}@${lineNo}`);
+      m = ln.match(/pathname\s*===\s*['"`](\/[^'"`]*)['"`]/);
+      if (m) routes.push(`ROUTE ${m[1]}@${lineNo}`);
       m = ln.match(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_]\w*)/i);
       if (m) tables.push(`${m[1]}@${lineNo}`);
-      m = ln.match(/(?:from|require\s*\(|import\s*\()\s*['"](\.[^'"]+)['"]/);
+      m = ln.match(/(?:from|require\s*\(|import\s*\(|import\s+)\s*['"](\.[^'"]+)['"]/);
       if (m) imports.add(m[1]);
     }
   }
@@ -163,13 +165,19 @@ if (Buffer.byteLength(rendered, 'utf8') > maxBytes) {
   } else {
     rendered = warn + rendered;
   }
-  rendered = rendered.slice(0, maxBytes - 80) + `\n\n... [TRUNCATED at --max-bytes=${maxBytes}; map is incomplete]\n`;
+  const suffix = `\n\n... [TRUNCATED at --max-bytes=${maxBytes}; map is incomplete]\n`;
+  const maxBody = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
+  const buf = Buffer.from(rendered, 'utf8');
+  rendered = buf.subarray(0, maxBody).toString('utf8') + suffix;
 }
 
 const ms = (performance.now() - t0).toFixed(1);
 if (outPath) {
-  fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
-  fs.writeFileSync(outPath, rendered, 'utf8');
+  const absOut = path.resolve(outPath);
+  fs.mkdirSync(path.dirname(absOut), { recursive: true });
+  const tmpOut = `${absOut}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpOut, rendered, 'utf8');
+  fs.renameSync(tmpOut, absOut);
   console.log(`CODEMAP OK | out=${outPath} | prod=${prodFiles.length} | tests=${testFiles.length} | routes=${allRoutes.length} | tables=${allTables.length} | truncated=${truncated} | bytes=${Buffer.byteLength(rendered, 'utf8')} | wall=${ms}ms`);
 } else {
   process.stdout.write(rendered);

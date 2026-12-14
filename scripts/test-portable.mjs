@@ -267,7 +267,11 @@ try {
       }
     );
     const byId = new Map(resps.map((r) => [r.id, r.result]));
-    assert.equal(byId.get(2).tools.length, 7);
+    const toolNames = byId.get(2).tools.map((t) => t.name);
+    assert.equal(toolNames.length, 10);
+    for (const reqTool of ["rig_remember", "rig_recall", "rig_backup", "rig_export", "rig_restore"]) {
+      assert.ok(toolNames.includes(reqTool), `missing tool ${reqTool}`);
+    }
     const recall = JSON.parse(byId.get(4).content[0].text);
     assert.equal(recall.memories.length, 1);
     const cons = JSON.parse(byId.get(5).content[0].text);

@@ -21,12 +21,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Run portable CLI, MCP privacy, and packaging tests
+      - name: Run portable CLI, MCP memory & collision/recovery, and packaging tests
         run: npm test
+      - name: Verify npm tarball contents
+        run: npm run test:pack
       - name: Run reproducible local micro-benchmark
         run: npm run bench
-      - name: Run same-task A/B benchmark (OFF vs ON)
+      - name: Run fast single-fixture A/B regression check (OFF vs ON)
         run: npm run bench:ab
+      - name: Run multi-fixture benchmark across 3 repos (Node API, 4-pkg Monorepo, Python AST)
+        run: npm run bench:multi
 
   windows-selftests:
     runs-on: windows-latest
@@ -39,6 +43,11 @@ jobs:
         shell: powershell
         run: |
           powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\verify\briefs-v5-selftest\run-selftest.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run semantic brief review selftest (PowerShell 5.1)
+        shell: powershell
+        run: |
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\briefs\semantic-review\tests\run-semantic-tests.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Claude Code mirror orchestrator selftest (PowerShell 5.1)
         shell: powershell

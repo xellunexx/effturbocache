@@ -1,27 +1,34 @@
 {
   "name": "effturbocache",
-  "version": "1.0.0",
-  "description": "Portable AI agent utility layer (CLI, regex codemap, GOAL.json ship-lock, local-only-by-default FTS5 MCP, SKILL.md pack) + Windows PowerShell 5.1 orchestration & warm-cache brief rig.",
+  "version": "1.1.0",
+  "description": "Modular agent workflow toolkit: Portable Core (CLI, Tier 0 regex codemap, GOAL.json ship-lock, local FTS5 MCP, skills) + optional Windows PowerShell 5.1 Orchestrator.",
   "type": "module",
   "bin": {
     "effturbocache": "./bin/effturbocache.mjs"
   },
   "scripts": {
-    "test": "node scripts/test-portable.mjs",
+    "test": "npm run test:portable && npm run test:mem",
+    "test:portable": "node scripts/test-portable.mjs",
+    "test:mem": "node scripts/test-mem.mjs",
+    "test:pack": "npm pack --dry-run",
     "bench": "node scripts/bench-smoke.mjs",
     "bench:ab": "node scripts/bench-ab.mjs",
+    "bench:multi": "node scripts/bench-multi.mjs",
     "bench:ab:live": "node scripts/bench-ab-live.mjs",
     "doctor": "node bin/effturbocache.mjs doctor"
   },
   "files": [
     "LICENSE",
     "README.md",
+    "MODULES.md",
     "bin/",
     "skills/",
     "bench/",
     "scripts/gen-codemap.mjs",
     "scripts/bench-ab.mjs",
+    "scripts/bench-multi.mjs",
     "scripts/bench-ab-live.mjs",
+    "scripts/test-mem.mjs",
     "mcp/rig-mem/",
     "briefs/",
     "rules/",

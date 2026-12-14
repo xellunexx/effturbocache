@@ -16,7 +16,7 @@ const __dirname = path.dirname(__filename);
 const PKG_ROOT = path.resolve(__dirname, "..");
 
 function printHelp() {
-  console.log(`effturbocache v1.0.0 — AgentOps Control Plane CLI
+  console.log(`effturbocache v1.1.0 — Modular Agent Workflow Toolkit (Portable Core)
 
 Usage:
   effturbocache toggle <on|off|status> [--reason "<text>"]

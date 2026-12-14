@@ -21,7 +21,7 @@ VALID_KINDS = ("ruling", "gotcha", "ambush", "ship", "env", "lesson", "summary")
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
-PRAGMA busy_timeout=5000;
+PRAGMA busy_timeout=15000;
 
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
@@ -98,7 +98,7 @@ def load_config() -> dict[str, Any]:
 
 def open_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+    con = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA_SQL)
     return con
@@ -125,6 +125,20 @@ def _row_to_dict(r: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _begin_immediate(con: sqlite3.Connection) -> None:
+    import time
+
+    deadline = time.monotonic() + 15.0
+    while True:
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def tool_remember(con: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
     project = str(args.get("project", "")).strip().lower() or "global"
     kind = str(args.get("kind", "")).strip().lower()
@@ -134,27 +148,67 @@ def tool_remember(con: sqlite3.Connection, args: dict[str, Any]) -> dict[str, An
     body = str(args.get("body", "")).strip()
     if not title or not body:
         raise ValueError("title and body are required")
+    mode = str(args.get("mode", "upsert") or "upsert").strip().lower()
+    if mode not in ("upsert", "create", "update"):
+        raise ValueError("mode must be one of 'upsert', 'create', 'update'")
+    allow_duplicate = bool(args.get("allow_duplicate", False))
     tags = [str(t).strip() for t in (args.get("tags") or []) if str(t).strip()]
     ref_sha = str(args.get("ref_sha", "") or "").strip()
     ref_path = str(args.get("ref_path", "") or "").strip()
     mid = _mem_id(project, kind, title)
     now = _now_iso()
-    con.execute(
-        """
-        INSERT INTO memories(id, project, kind, title, body, tags_json, ref_sha, ref_path, created_at, updated_at, active)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-        ON CONFLICT(id) DO UPDATE SET
-            body=excluded.body,
-            tags_json=excluded.tags_json,
-            ref_sha=CASE WHEN excluded.ref_sha <> '' THEN excluded.ref_sha ELSE memories.ref_sha END,
-            ref_path=CASE WHEN excluded.ref_path <> '' THEN excluded.ref_path ELSE memories.ref_path END,
-            updated_at=excluded.updated_at,
-            active=1
-        """,
-        (mid, project, kind, title, body, json.dumps(tags), ref_sha, ref_path, now, now),
-    )
-    row = con.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
-    return {"status": "saved", "memory": _row_to_dict(row)}
+
+    _begin_immediate(con)
+    try:
+        existing = con.execute("SELECT id, active FROM memories WHERE id = ?", (mid,)).fetchone()
+        replaced = False
+        status = "saved"
+        if mode == "create":
+            if existing is not None:
+                if not allow_duplicate:
+                    raise ValueError(
+                        f"Memory collision for ({project}, {kind}, {title!r}); pass mode='update'/'upsert' to replace or allow_duplicate=True to keep both"
+                    )
+                mid = hashlib.sha256(
+                    f"{project}|{kind}|{title}|{now}|{os.urandom(8).hex()}".encode("utf-8")
+                ).hexdigest()[:16]
+                status = "created_duplicate"
+            else:
+                status = "created"
+        elif mode == "update":
+            if existing is None:
+                raise ValueError(
+                    f"Memory not found for ({project}, {kind}, {title!r}); pass mode='create' or mode='upsert'"
+                )
+            replaced = True
+            status = "updated"
+        else:
+            replaced = existing is not None
+            status = "saved"
+
+        con.execute(
+            """
+            INSERT INTO memories(id, project, kind, title, body, tags_json, ref_sha, ref_path, created_at, updated_at, active)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            ON CONFLICT(id) DO UPDATE SET
+                body=excluded.body,
+                tags_json=excluded.tags_json,
+                ref_sha=CASE WHEN excluded.ref_sha <> '' THEN excluded.ref_sha ELSE memories.ref_sha END,
+                ref_path=CASE WHEN excluded.ref_path <> '' THEN excluded.ref_path ELSE memories.ref_path END,
+                updated_at=excluded.updated_at,
+                active=1
+            """,
+            (mid, project, kind, title, body, json.dumps(tags), ref_sha, ref_path, now, now),
+        )
+        row = con.execute("SELECT * FROM memories WHERE id = ?", (mid,)).fetchone()
+        con.execute("COMMIT")
+    except Exception:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    return {"status": status, "replaced": replaced, "memory": _row_to_dict(row)}
 
 
 def tool_recall(con: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
@@ -416,6 +470,152 @@ def tool_consolidate(con: sqlite3.Connection, cfg: dict[str, Any], args: dict[st
     return {"status": "consolidated", "backend": backend, "entries_summarized": len(rows), "summary": saved["memory"]}
 
 
+def tool_backup(con: sqlite3.Connection, db_path: Path, args: dict[str, Any]) -> dict[str, Any]:
+    dest_raw = str(args.get("dest_path", "") or "").strip()
+    if not dest_raw:
+        raise ValueError("dest_path is required")
+    dest = Path(dest_raw).expanduser().resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dest = dest.parent / f".{dest.name}.tmp-{os.getpid()}-{os.urandom(4).hex()}"
+    dst_con = sqlite3.connect(str(tmp_dest), timeout=15.0, isolation_level=None)
+    try:
+        con.backup(dst_con)
+        chk = dst_con.execute("PRAGMA integrity_check").fetchone()[0]
+        if chk != "ok":
+            raise RuntimeError(f"Backup integrity check failed: {chk}")
+    finally:
+        dst_con.close()
+    os.replace(str(tmp_dest), str(dest))
+    digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+    return {
+        "status": "backed_up",
+        "source_db": str(db_path),
+        "dest_path": str(dest),
+        "bytes": dest.stat().st_size,
+        "sha256": digest,
+        "integrity": "ok",
+    }
+
+
+def tool_export(con: sqlite3.Connection, args: dict[str, Any]) -> dict[str, Any]:
+    dest_raw = str(args.get("dest_path", "") or "").strip()
+    if not dest_raw:
+        raise ValueError("dest_path is required")
+    include_inactive = bool(args.get("include_inactive", False))
+    dest = Path(dest_raw).expanduser().resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    where = "" if include_inactive else "WHERE active = 1"
+    rows = con.execute(f"SELECT * FROM memories {where} ORDER BY created_at ASC, id ASC").fetchall()
+    memories = [_row_to_dict(r) for r in rows]
+    payload = {
+        "schema": "effturbocache-mem-export/1",
+        "exported_at": _now_iso(),
+        "count": len(memories),
+        "memories": memories,
+    }
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    tmp_dest = dest.parent / f".{dest.name}.tmp-{os.getpid()}-{os.urandom(4).hex()}"
+    tmp_dest.write_bytes(encoded)
+    os.replace(str(tmp_dest), str(dest))
+    return {
+        "status": "exported",
+        "dest_path": str(dest),
+        "count": len(memories),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+    }
+
+
+def tool_restore(con: sqlite3.Connection, db_path: Path, args: dict[str, Any]) -> dict[str, Any]:
+    src_raw = str(args.get("source_path", "") or "").strip()
+    if not src_raw:
+        raise ValueError("source_path is required")
+    src = Path(src_raw).expanduser().resolve()
+    if not src.is_file():
+        raise ValueError(f"source_path not found: {src}")
+
+    if src.suffix.lower() == ".json":
+        mode = str(args.get("mode", "merge") or "merge").strip().lower()
+        if mode not in ("merge", "replace"):
+            raise ValueError("JSON restore mode must be 'merge' or 'replace'")
+        data = json.loads(src.read_text(encoding="utf-8"))
+        if data.get("schema") != "effturbocache-mem-export/1" or not isinstance(data.get("memories"), list):
+            raise ValueError("Invalid export JSON schema; expected effturbocache-mem-export/1")
+        _begin_immediate(con)
+        try:
+            if mode == "replace":
+                con.execute("DELETE FROM memories")
+            restored = 0
+            for item in data["memories"]:
+                kind = str(item.get("kind", "")).strip().lower()
+                if kind not in VALID_KINDS:
+                    raise ValueError(f"Invalid kind in export: {kind!r}")
+                mid = str(item.get("id") or _mem_id(str(item.get("project", "global")), kind, str(item.get("title", ""))))
+                tags_json = json.dumps([str(t) for t in (item.get("tags") or [])])
+                created_at = str(item.get("created_at") or _now_iso())
+                updated_at = str(item.get("updated_at") or created_at)
+                active = 1 if item.get("active", True) else 0
+                con.execute(
+                    """
+                    INSERT INTO memories(id, project, kind, title, body, tags_json, ref_sha, ref_path, created_at, updated_at, active)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        project=excluded.project,
+                        kind=excluded.kind,
+                        title=excluded.title,
+                        body=excluded.body,
+                        tags_json=excluded.tags_json,
+                        ref_sha=excluded.ref_sha,
+                        ref_path=excluded.ref_path,
+                        updated_at=excluded.updated_at,
+                        active=excluded.active
+                    """,
+                    (
+                        mid,
+                        str(item.get("project", "global")).strip().lower() or "global",
+                        kind,
+                        str(item.get("title", "")).strip(),
+                        str(item.get("body", "")).strip(),
+                        tags_json,
+                        str(item.get("ref_sha", "") or ""),
+                        str(item.get("ref_path", "") or ""),
+                        created_at,
+                        updated_at,
+                        active,
+                    ),
+                )
+                restored += 1
+            con.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+            con.execute("COMMIT")
+        except Exception:
+            try:
+                con.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        chk = con.execute("PRAGMA integrity_check").fetchone()[0]
+        if chk != "ok":
+            raise RuntimeError(f"Post-restore integrity check failed: {chk}")
+        return {"status": "restored_json", "mode": mode, "restored": restored, "db_path": str(db_path), "integrity": "ok"}
+
+    src_con = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=15.0)
+    try:
+        chk_src = src_con.execute("PRAGMA integrity_check").fetchone()[0]
+        if chk_src != "ok":
+            raise ValueError(f"Backup database failed integrity_check: {chk_src}")
+        has_tbl = src_con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone()
+        if has_tbl is None:
+            raise ValueError("Backup database does not contain memories table")
+        src_con.backup(con)
+    finally:
+        src_con.close()
+    con.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+    chk = con.execute("PRAGMA integrity_check").fetchone()[0]
+    if chk != "ok":
+        raise RuntimeError(f"Post-restore integrity check failed: {chk}")
+    total = con.execute("SELECT COUNT(*) FROM memories WHERE active = 1").fetchone()[0]
+    return {"status": "restored_sqlite", "active_count": total, "source_path": str(src), "db_path": str(db_path), "integrity": "ok"}
+
+
 def tool_stats(con: sqlite3.Connection, cfg: dict[str, Any], db_path: Path) -> dict[str, Any]:
     total = con.execute("SELECT COUNT(*) FROM memories WHERE active = 1").fetchone()[0]
     by_proj = {
@@ -440,7 +640,7 @@ def tool_stats(con: sqlite3.Connection, cfg: dict[str, Any], db_path: Path) -> d
 TOOLS_SCHEMA = [
     {
         "name": "rig_remember",
-        "description": "Zero-LLM deterministic upsert of a durable AgentOps rig ruling, gotcha, ambush, ship receipt, env fact, or lesson.",
+        "description": "Zero-LLM note storage with deterministic ID (project+kind+title). Supports explicit collision modes: upsert (default, replaces same title), create (fails on collision unless allow_duplicate=true), or update (fails if missing).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -448,6 +648,8 @@ TOOLS_SCHEMA = [
                 "kind": {"type": "string", "enum": list(VALID_KINDS)},
                 "title": {"type": "string"},
                 "body": {"type": "string"},
+                "mode": {"type": "string", "enum": ["upsert", "create", "update"], "default": "upsert"},
+                "allow_duplicate": {"type": "boolean", "default": False},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "ref_sha": {"type": "string"},
                 "ref_path": {"type": "string"},
@@ -533,6 +735,39 @@ TOOLS_SCHEMA = [
         "description": "Return counts, DB size, and consolidation model configuration for effturbocache-mem.",
         "inputSchema": {"type": "object", "properties": {}},
     },
+    {
+        "name": "rig_backup",
+        "description": "Create an atomic, integrity-verified online SQLite backup copy of rig.sqlite3.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"dest_path": {"type": "string"}},
+            "required": ["dest_path"],
+        },
+    },
+    {
+        "name": "rig_export",
+        "description": "Export memories to a versioned portable JSON snapshot (effturbocache-mem-export/1) with SHA-256 verification.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dest_path": {"type": "string"},
+                "include_inactive": {"type": "boolean", "default": False},
+            },
+            "required": ["dest_path"],
+        },
+    },
+    {
+        "name": "rig_restore",
+        "description": "Restore rig memories from a verified SQLite backup or effturbocache-mem-export/1 JSON file and rebuild FTS5.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_path": {"type": "string"},
+                "mode": {"type": "string", "enum": ["merge", "replace"], "default": "merge"},
+            },
+            "required": ["source_path"],
+        },
+    },
 ]
 
 
@@ -575,6 +810,12 @@ def handle_request(con: sqlite3.Connection, cfg: dict[str, Any], db_path: Path, 
                 res = tool_consolidate(con, cfg, targs)
             elif tname == "rig_stats":
                 res = tool_stats(con, cfg, db_path)
+            elif tname == "rig_backup":
+                res = tool_backup(con, db_path, targs)
+            elif tname == "rig_export":
+                res = tool_export(con, targs)
+            elif tname == "rig_restore":
+                res = tool_restore(con, db_path, targs)
             else:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Unknown tool: {tname}"}}
             return {

@@ -174,8 +174,24 @@ try {
     assert.equal(clean.status, 0, `expected exit 0 when clean: ${clean.stdout}`);
     assert.match(clean.stdout, /PROC-AUDIT CLEAN \| new=0/);
 
-    const sleeper = spawn(process.execPath, ["-e", `setTimeout(() => {}, 20000); // ${marker}`], {
-      stdio: "ignore"
+    const sleeper = spawn(process.execPath, ["-e", `process.stdout.write("READY\\n"); setTimeout(() => {}, 20000); // ${marker}`], {
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    await new Promise((resolve, reject) => {
+      const to = setTimeout(() => reject(new Error("sleeper did not emit READY within 5s")), 5000);
+      let buf = "";
+      sleeper.stdout.setEncoding("utf8");
+      sleeper.stdout.on("data", (chunk) => {
+        buf += chunk;
+        if (buf.includes("READY")) {
+          clearTimeout(to);
+          resolve();
+        }
+      });
+      sleeper.on("error", (err) => {
+        clearTimeout(to);
+        reject(err);
+      });
     });
     try {
       const baseWithSleeper = path.join(tmpDir, "proc-baseline-live.json");
@@ -183,7 +199,8 @@ try {
       assert.equal(b2.status, 0, b2.stderr);
       const b2Doc = JSON.parse(fs.readFileSync(baseWithSleeper, "utf8"));
       assert.equal(b2Doc.schema, "effturbocache-proc-baseline/2");
-      assert.ok(b2Doc.identities.some((id) => String(id).startsWith(`${sleeper.pid}:`)), "baseline must record pid:start");
+      const sleeperIdent = b2Doc.identities.find((id) => String(id).startsWith(`${sleeper.pid}:`));
+      assert.ok(sleeperIdent && sleeperIdent.length > `${sleeper.pid}:`.length, `baseline must record non-empty pid:start, got ${JSON.stringify(b2Doc.identities)}`);
 
       // Simulate PID reuse: same PID, different start timestamp -> diff MUST flag it as new
       b2Doc.identities = b2Doc.identities.map((id) =>
@@ -585,15 +602,40 @@ try {
     const sealedPass = runCli(["check-goal", "--verify", "--strict", "--require-seal", sealGoalPath], { ...secEnv, EFFTURBO_MODE: "off" });
     assert.equal(sealedPass.status, 0, sealedPass.stdout + sealedPass.stderr);
 
-    // Signed receipt rejected if secret is dropped (WAIVER_SECRET_REQUIRED)
+    // --strict + --allow-bypass when EFFTURBO_MODE=off: --strict wins (rejects unverified bypass)
+    const strictWinsOff = runCli(["check-goal", "--verify", "--strict", "--allow-bypass", sealGoalPath], { ...secEnv, EFFTURBO_MODE: "off" });
+    assert.equal(strictWinsOff.status, 0, strictWinsOff.stdout + strictWinsOff.stderr);
+    const strictBlocksBadGoalOff = runCli(["check-goal", "--verify", "--strict", "--allow-bypass", "--require-seal", path.join(secWork, "unsealed.goal.json")], (() => {
+      fs.writeFileSync(path.join(secWork, "unsealed.goal.json"), JSON.stringify({ schema: "agentops-goal/1", pipeline: "unsealed-p", requirements: [{ id: "REQ-01", title: "x", acceptance_check: "y", status: "PENDING" }] }), "utf8");
+      return { ...secEnv, EFFTURBO_MODE: "off" };
+    })());
+    assert.equal(strictBlocksBadGoalOff.status, 2);
+
+    // Signed receipt rejected if secret is dropped (GOAL_SECRET_REQUIRED / WAIVER_SECRET_REQUIRED)
     const noSecret = runCli(["check-goal", "--verify", sealGoalPath], { EFFTURBO_HOME: secHome });
     assert.equal(noSecret.status, 2);
     assert.match(noSecret.stdout + noSecret.stderr, /GOAL_SECRET_REQUIRED|WAIVER_SECRET_REQUIRED/);
 
-    // Workspace-local --waiver-dir rejected under --strict
+    // Unsigned waiver issued without secret fails closed under --strict
+    const unsignedHome = path.join(tmpDir, "unsigned-home");
+    assert.equal(runCli(["waive", sealGoalPath, "--req", "REQ-02", "--operator", "anon", "--reason", "unsigned"], { EFFTURBO_HOME: unsignedHome }).status, 0);
+    const unsignedStrict = runCli(["check-goal", "--verify", "--strict", sealGoalPath], { EFFTURBO_HOME: unsignedHome });
+    assert.equal(unsignedStrict.status, 2);
+    assert.match(unsignedStrict.stdout, /WAIVER_SECRET_REQUIRED/);
+
+    // Workspace-local --waiver-dir or --manifest-dir rejected under --strict
     const localWaiver = runCli(["check-goal", "--strict", "--waiver-dir", path.join(secWork, "w"), sealGoalPath], secEnv);
     assert.equal(localWaiver.status, 2);
     assert.match(localWaiver.stderr, /WAIVER_DIR_UNTRUSTED/);
+
+    const localManifest = runCli(["check-goal", "--strict", "--manifest-dir", path.join(secWork, "m"), sealGoalPath], secEnv);
+    assert.equal(localManifest.status, 2);
+    assert.match(localManifest.stderr, /MANIFEST_DIR_UNTRUSTED/);
+
+    // Wrong HMAC secret -> GOAL_HMAC_INVALID on sealed manifest
+    const wrongManifestSecret = runCli(["check-goal", "--verify", "--strict", sealGoalPath], { EFFTURBO_HOME: secHome, EFFTURBO_WAIVER_SECRET: "wrong-secret" });
+    assert.equal(wrongManifestSecret.status, 2);
+    assert.match(wrongManifestSecret.stderr, /GOAL_HMAC_INVALID/);
 
     // Forged verify_cmd / deleted REQ caught by seal manifest
     const forged = JSON.parse(JSON.stringify(baseGoal));

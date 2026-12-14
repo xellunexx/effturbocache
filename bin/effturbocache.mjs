@@ -429,7 +429,7 @@ function runSafeVerifyCmd(verifyCmd, cwd) {
   return { ok: vr.status === 0, code: vr.status === 0 ? undefined : "VERIFY_CMD_FAIL", status: vr.status ?? 1, exe: resolved.exe };
 }
 
-function verifyGoalManifest(manifestDir, data, requireSeal) {
+function verifyGoalManifest(manifestDir, data, requireSeal, strictMode = false) {
   const mPath = manifestFilePath(manifestDir, data.pipeline);
   if (!fs.existsSync(mPath)) {
     if (requireSeal) {
@@ -449,6 +449,9 @@ function verifyGoalManifest(manifestDir, data, requireSeal) {
   const secret = process.env.EFFTURBO_WAIVER_SECRET;
   if (manifest.hmac_sha256 && !secret) {
     return { ok: false, code: "GOAL_SECRET_REQUIRED", detail: "manifest carries hmac_sha256 but EFFTURBO_WAIVER_SECRET is unset" };
+  }
+  if (strictMode && !secret) {
+    return { ok: false, code: "GOAL_SECRET_REQUIRED", detail: "EFFTURBO_WAIVER_SECRET is required for sealed manifests under --strict" };
   }
   if (secret) {
     const wantHmac = computeManifestHmac(manifest, secret);
@@ -580,7 +583,12 @@ function cmdWaive(argv = []) {
     process.exit(2);
   }
   const data = loaded.data;
-  const req = data.requirements.find((r) => r && typeof r === "object" && typeof r.id === "string" && r.id.trim() === reqId);
+  const matches = data.requirements.filter((r) => r && typeof r === "object" && typeof r.id === "string" && r.id.trim().toUpperCase() === reqId.toUpperCase());
+  if (matches.length > 1) {
+    console.error(`DUPLICATE_REQ_ID: requirement '${reqId}' appears multiple times in ${full}`);
+    process.exit(2);
+  }
+  const req = matches[0];
   if (!req) {
     console.error(`WAIVER ERROR: requirement '${reqId}' not found in ${full}`);
     process.exit(2);
@@ -628,6 +636,10 @@ function cmdCheckGoal(argv) {
     console.error(`WAIVER_DIR_UNTRUSTED (${waiverDir}): --waiver-dir cannot reside inside the workspace under --strict | ship_lock=LOCKED`);
     process.exit(2);
   }
+  if (strict && (isSubpathOrSame(path.dirname(full), manifestDir) || isSubpathOrSame(process.cwd(), manifestDir))) {
+    console.error(`MANIFEST_DIR_UNTRUSTED (${manifestDir}): --manifest-dir cannot reside inside the workspace under --strict | ship_lock=LOCKED`);
+    process.exit(2);
+  }
   const loaded = loadValidGoalFile(full);
   if (loaded.error) {
     console.error(loaded.error);
@@ -635,7 +647,7 @@ function cmdCheckGoal(argv) {
   }
   const data = loaded.data;
 
-  const manifestCheck = verifyGoalManifest(manifestDir, data, requireSeal);
+  const manifestCheck = verifyGoalManifest(manifestDir, data, requireSeal, strict);
   if (!manifestCheck.ok) {
     console.error(`GOAL ${data.pipeline} | ${manifestCheck.code}: ${manifestCheck.detail} | SHIP_LOCKED`);
     process.exit(2);
@@ -736,6 +748,43 @@ function procIdentityKey(p) {
   return `${p.pid}:${p.start || ""}`;
 }
 
+function listLinuxProcProcesses(rx) {
+  const out = [];
+  let entries;
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return null;
+  }
+  for (const ent of entries) {
+    if (!/^\d+$/.test(ent)) continue;
+    const pid = Number(ent);
+    if (pid === process.pid) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${ent}/stat`, "utf8");
+      const openParen = stat.indexOf("(");
+      const closeParen = stat.lastIndexOf(")");
+      if (openParen < 0 || closeParen <= openParen) continue;
+      const name = stat.slice(openParen + 1, closeParen);
+      const rest = stat.slice(closeParen + 2).trim().split(/\s+/);
+      if (rest.length < 20) continue;
+      const ppid = Number(rest[1]);
+      const start = String(rest[19] || "");
+      if (ppid === process.pid) continue;
+      let cmd = name;
+      try {
+        const rawCmd = fs.readFileSync(`/proc/${ent}/cmdline`);
+        const decoded = rawCmd.toString("utf8").replace(/\0+/g, " ").trim();
+        if (decoded) cmd = decoded;
+      } catch {}
+      if (cmd.includes("effturbocache.mjs") && cmd.includes("proc-audit")) continue;
+      if (!rx.test(name) && !rx.test(cmd)) continue;
+      out.push({ pid, ppid, start, name, cmd });
+    } catch {}
+  }
+  return out;
+}
+
 function listCandidateProcesses() {
   if (process.platform === "win32") {
     const ps = `$self = $PID; $caller = ${process.pid}; $rx = '^(node|python|pythonw|cloudflared|uvicorn|vite|chromium|msedge|chrome|cargo|java)\\.exe$'; @(Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $self -and $_.ProcessId -ne $caller -and $_.ParentProcessId -ne $self -and $_.Name -match $rx } | ForEach-Object { $st = if ($_.CreationDate) { [string]$_.CreationDate.ToUniversalTime().Ticks } else { '' }; [pscustomobject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; start = $st; name = [string]$_.Name; cmd = [string]$_.CommandLine } }) | ConvertTo-Json -Compress`;
@@ -749,18 +798,40 @@ function listCandidateProcesses() {
     const list = Array.isArray(parsed) ? parsed : [parsed];
     return list.filter((p) => p.pid !== process.pid && !(p.cmd && p.cmd.includes("effturbocache.mjs") && p.cmd.includes("proc-audit")));
   }
-  const res = spawnSync("ps", ["-eo", "pid=,ppid=,lstart=,comm=,args="], { encoding: "utf8" });
+  const rx = /\b(node|python|python3|uvicorn|vite|cloudflared|chromium|chrome|cargo|java)\b/;
+  if (process.platform === "linux") {
+    const nativeProcs = listLinuxProcProcesses(rx);
+    if (nativeProcs !== null) return nativeProcs;
+  }
+  const psEnv = { ...process.env, LC_ALL: "C", LANG: "C" };
+  let res = spawnSync("ps", ["-eo", "pid=,ppid=,lstart=,comm=,args="], { encoding: "utf8", env: psEnv });
+  const out = [];
+  if (res.status === 0 && (res.stdout || "").trim()) {
+    for (const line of (res.stdout || "").split("\n")) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(\S+)\s*(.*)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const ppid = Number(m[2]);
+      const start = m[3].replace(/\s+/g, "_");
+      const name = m[4];
+      const cmd = m[5] || name;
+      if (pid === process.pid || ppid === process.pid) continue;
+      if (cmd.includes("effturbocache.mjs") && cmd.includes("proc-audit")) continue;
+      if (!rx.test(name) && !rx.test(cmd)) continue;
+      out.push({ pid, ppid, start, name, cmd });
+    }
+    return out;
+  }
+  res = spawnSync("ps", ["-eo", "pid=,ppid=,etime=,comm=,args="], { encoding: "utf8", env: psEnv });
   if (res.status !== 0) {
     throw new Error((res.stderr || res.stdout || "ps query failed").trim());
   }
-  const rx = /\b(node|python|python3|uvicorn|vite|cloudflared|chromium|chrome|cargo|java)\b/;
-  const out = [];
   for (const line of (res.stdout || "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(\S+)\s*(.*)$/);
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s*(.*)$/);
     if (!m) continue;
     const pid = Number(m[1]);
     const ppid = Number(m[2]);
-    const start = m[3].replace(/\s+/g, "_");
+    const start = m[3];
     const name = m[4];
     const cmd = m[5] || name;
     if (pid === process.pid || ppid === process.pid) continue;

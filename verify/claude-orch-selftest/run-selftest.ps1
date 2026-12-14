@@ -433,7 +433,7 @@ try {
     Set-StageWork $work2
     $r = Invoke-Tick @('-LaunchWorker', $workerBrief)
     Set-StageWork $work
-    Add-Result 'T21' (($r.Exit -ne 0) -and ($r.Text -match 'brief <WORK>=.+ != STAGE.json work') -and ((Get-RegCount) -eq 0)) 'STAGE work is another valid worktree than the brief <WORK>: LAUNCH REFUSED (paths bound)' $r.Text
+    Add-Result 'T21' (($r.Exit -ne 0) -and ($r.Text -match '(?s)brief <WORK>=.+?!=\s*STAGE\.json\s+work') -and ((Get-RegCount) -eq 0)) 'STAGE work is another valid worktree than the brief <WORK>: LAUNCH REFUSED (paths bound)' $r.Text
 
     # ---------- T22 -gemini namespace refused before the gates run ----------
     $gem = Join-Path $ops 'briefs\demo-gemini.worker.md'

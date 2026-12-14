@@ -41,7 +41,8 @@ $git = @(Get-Command git -CommandType Application -All -ErrorAction SilentlyCont
 if ($git.Count -eq 0) { throw 'git.exe not found on PATH' }
 $git = [string]$git[0].Source
 
-$box = Join-Path $env:TEMP ('cos-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$tempRoot = [System.IO.Path]::GetFullPath($env:TEMP)
+$box = Join-Path $tempRoot ('cos-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $ops = Join-Path $box 'ops'
 $orch = Join-Path $ops 'orchestrator'
 $statePath = Join-Path $orch 'claude-state.json'

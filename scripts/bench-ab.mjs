@@ -299,7 +299,7 @@ try {
     ]
   };
   fs.writeFileSync(goalPath, JSON.stringify(goalDoc, null, 2) + "\n", "utf8");
-  const goalChk = spawnSync(process.execPath, [CLI, "check-goal", goalPath, "--verify"], {
+  const goalChk = spawnSync(process.execPath, [CLI, "check-goal", goalPath, "--verify", "--strict"], {
     cwd: armOnRepo,
     encoding: "utf8",
     env: { ...process.env, EFFTURBO_HOME: effHomeOn, EFFTURBO_MODE: "on" }
@@ -354,7 +354,7 @@ try {
   console.log("| Metric | Arm A (`EFFTURBO_MODE=off`) | Arm B (`EFFTURBO_MODE=on`) | Measured Delta |");
   console.log("|---|---:|---:|---:|");
   console.log(`| **Discovery Reads (files)** | ${offMetrics.discovery_files} | ${onMetrics.discovery_files} | ${summary.deltas.discovery_files_pct} |`);
-  console.log(`| **Discovery Read Size** | ${offMetrics.discovery_bytes} B (~${offMetrics.est_discovery_tokens} tok) | ${onMetrics.discovery_bytes} B (~${onMetrics.est_discovery_tokens} tok) | **${summary.deltas.discovery_bytes_pct}** |`);
+  console.log(`| **Discovery Read Size** | ${offMetrics.discovery_bytes} B (~${offMetrics.est_discovery_tokens} est. bytes/4) | ${onMetrics.discovery_bytes} B (~${onMetrics.est_discovery_tokens} est. bytes/4) | **${summary.deltas.discovery_bytes_pct}** |`);
   console.log(`| **Pre-Flight Trap Caught** | false (hit surprise fail) | true (${preflightHits[0]}) | **0 surprise fails** |`);
   console.log(`| **Test File Executions** | ${offMetrics.test_file_runs} (3x full suite) | ${onMetrics.test_file_runs} (1 Tier0 + ${onTier1.ran} Tier1 + ${onTier2.ran} Tier2) | **${summary.deltas.test_file_runs_pct}** |`);
   console.log(`| **Test Wall-Clock (ms)** | ${offMetrics.test_wall_ms} ms | ${onMetrics.test_wall_ms} ms | ${summary.deltas.test_wall_ms_pct} |`);

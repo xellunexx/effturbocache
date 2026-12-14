@@ -178,6 +178,21 @@ try {
       stdio: "ignore"
     });
     try {
+      const baseWithSleeper = path.join(tmpDir, "proc-baseline-live.json");
+      const b2 = runCli(["proc-audit", "--baseline", baseWithSleeper, "--scope", marker]);
+      assert.equal(b2.status, 0, b2.stderr);
+      const b2Doc = JSON.parse(fs.readFileSync(baseWithSleeper, "utf8"));
+      assert.equal(b2Doc.schema, "effturbocache-proc-baseline/2");
+      assert.ok(b2Doc.identities.some((id) => String(id).startsWith(`${sleeper.pid}:`)), "baseline must record pid:start");
+
+      // Simulate PID reuse: same PID, different start timestamp -> diff MUST flag it as new
+      b2Doc.identities = b2Doc.identities.map((id) =>
+        String(id).startsWith(`${sleeper.pid}:`) ? `${sleeper.pid}:stale-reused-start` : id
+      );
+      fs.writeFileSync(baseWithSleeper, JSON.stringify(b2Doc, null, 2) + "\n", "utf8");
+      const reused = runCli(["proc-audit", "--diff", baseWithSleeper, "--scope", marker]);
+      assert.equal(reused.status, 1, `expected exit 1 when start timestamp changed (PID reuse): ${reused.stdout}`);
+
       const dirty = runCli(["proc-audit", "--diff", baseFile, "--scope", marker]);
       assert.equal(dirty.status, 1, `expected exit 1 on spawned orphan, got ${dirty.status}: ${dirty.stdout}`);
       assert.match(dirty.stdout, /PROC-AUDIT UNSAFE \| new=1/);
@@ -189,7 +204,7 @@ try {
     await new Promise((r) => setTimeout(r, 200));
     const afterClean = runCli(["proc-audit", "--diff", baseFile, "--scope", marker]);
     assert.equal(afterClean.status, 0, `expected clean after kill: ${afterClean.stdout}`);
-    pass("proc-audit baseline/diff");
+    pass("proc-audit pid:start baseline/diff & PID-reuse guard");
   }
 
   // 5. mcp-mem local-only privacy boundary (ignores cloud API keys unless explicitly opted in)
@@ -323,8 +338,12 @@ try {
     assert.match(bypassCodemap.stdout, /bypassed \(codemap/);
 
     const bypassGoal = runCli(["check-goal", path.join(ROOT, "examples", "example-goal.json")], envOn);
-    assert.equal(bypassGoal.status, 0, bypassGoal.stderr);
-    assert.match(bypassGoal.stdout, /bypassed \(check-goal/);
+    assert.equal(bypassGoal.status, 3, `expected exit 3 when check-goal bypassed, got ${bypassGoal.status}`);
+    assert.match(bypassGoal.stdout, /SHIP_LOCK_BYPASSED/);
+
+    const explicitBypass = runCli(["check-goal", path.join(ROOT, "examples", "example-goal.json"), "--allow-bypass"], envOn);
+    assert.equal(explicitBypass.status, 0, explicitBypass.stderr);
+    assert.match(explicitBypass.stdout, /SHIP_LOCK_BYPASSED/);
 
     const forcedGoal = runCli(["check-goal", path.join(ROOT, "examples", "example-goal.json"), "--force"], envOn);
     assert.equal(forcedGoal.status, 2);
@@ -427,7 +446,102 @@ try {
     const r2 = runCli(["check-goal", badSchema]);
     assert.equal(r2.status, 2, `expected exit 2 on wrong schema, got ${r2.status}`);
     assert.match(r2.stderr + r2.stdout, /GOAL SCHEMA ERROR/);
-    pass("check-goal corrupt JSON & schema fault injection");
+
+    const dupIds = path.join(tmpDir, "dup-ids.goal.json");
+    fs.writeFileSync(dupIds, JSON.stringify({
+      schema: "agentops-goal/1",
+      pipeline: "dup-pipe",
+      requirements: [
+        { id: "REQ-01", title: "A", acceptance_check: "x", status: "VERIFIED", evidence: "ok" },
+        { id: "REQ-01", title: "B", acceptance_check: "y", status: "VERIFIED", evidence: "ok" }
+      ]
+    }), "utf8");
+    const r3 = runCli(["check-goal", dupIds]);
+    assert.equal(r3.status, 2, `expected exit 2 on duplicate REQ IDs, got ${r3.status}`);
+    assert.match(r3.stdout, /DUPLICATE_REQ_ID/);
+    pass("check-goal corrupt JSON, invalid schema & duplicate-ID fault injection");
+  }
+
+  // 13. Adversarial Ship-Lock trust tests (self-waiver blocked, external SHA/HMAC waiver, --verify --strict)
+  {
+    const waiverHome = path.join(tmpDir, "waiver-home");
+    const secret = "test-operator-secret-99";
+    const wEnv = { EFFTURBO_HOME: waiverHome, EFFTURBO_WAIVER_SECRET: secret };
+    const advGoalPath = path.join(tmpDir, "adversarial.goal.json");
+    const advGoal = {
+      schema: "agentops-goal/1",
+      pipeline: "adv-pipe",
+      project: "demo",
+      human_outcome: "Verify strict ship-lock trust boundary.",
+      distilled_by: "client_spec",
+      updated_utc: "2026-12-14T00:00:00Z",
+      requirements: [
+        {
+          id: "REQ-01",
+          title: "Waived requirement",
+          source: "client_spec",
+          acceptance_check: "Must pass or hold valid external operator receipt",
+          owner_turn: "t1",
+          status: "WAIVED_BY_OPERATOR",
+          evidence: ""
+        },
+        {
+          id: "REQ-02",
+          title: "Text-only declared requirement",
+          source: "client_spec",
+          acceptance_check: "Must run verify_cmd under --strict",
+          owner_turn: "t1",
+          status: "VERIFIED",
+          evidence: "claimed ok without verify_cmd"
+        }
+      ]
+    };
+    fs.writeFileSync(advGoalPath, JSON.stringify(advGoal, null, 2) + "\n", "utf8");
+
+    // Self-certified WAIVED_BY_OPERATOR without external receipt MUST fail closed
+    const selfWaived = runCli(["check-goal", advGoalPath], wEnv);
+    assert.equal(selfWaived.status, 2, `self-waived GOAL.json must lock: ${selfWaived.stdout}`);
+    assert.match(selfWaived.stdout, /WAIVER_UNVERIFIED/);
+
+    // Issue legitimate external receipt outside the repo
+    const issue = runCli(
+      ["waive", advGoalPath, "--req", "REQ-01", "--operator", "xel", "--reason", "accepted known edge case"],
+      wEnv
+    );
+    assert.equal(issue.status, 0, issue.stderr + issue.stdout);
+    assert.match(issue.stdout, /WAIVER ISSUED/);
+
+    // Default check-goal accepts valid external waiver + declared REQ-02
+    const okNonStrict = runCli(["check-goal", advGoalPath], wEnv);
+    assert.equal(okNonStrict.status, 0, okNonStrict.stdout);
+    assert.match(okNonStrict.stdout, /waived=1/);
+    assert.match(okNonStrict.stdout, /declared=1/);
+
+    // Under --verify --strict, declaration-only REQ-02 fails closed (must have verify_cmd)
+    const strictFail = runCli(["check-goal", advGoalPath, "--verify", "--strict"], wEnv);
+    assert.equal(strictFail.status, 2, strictFail.stdout);
+    assert.match(strictFail.stdout, /REQ-02\(UNVERIFIED_DECLARATION_ONLY\)/);
+
+    // Give REQ-02 a passing verify_cmd -> now --verify --strict passes!
+    advGoal.requirements[1].verify_cmd = `"${process.execPath}" -e "process.exit(0)"`;
+    fs.writeFileSync(advGoalPath, JSON.stringify(advGoal, null, 2) + "\n", "utf8");
+    const strictPass = runCli(["check-goal", advGoalPath, "--verify", "--strict"], wEnv);
+    assert.equal(strictPass.status, 0, strictPass.stdout);
+    assert.match(strictPass.stdout, /machine=1, declared=0, waived=1/);
+
+    // Wrong HMAC secret -> rejected
+    const badSecret = runCli(["check-goal", advGoalPath], { EFFTURBO_HOME: waiverHome, EFFTURBO_WAIVER_SECRET: "wrong" });
+    assert.equal(badSecret.status, 2, badSecret.stdout);
+    assert.match(badSecret.stdout, /WAIVER_HMAC_INVALID/);
+
+    // Tamper waived requirement's acceptance_check -> SHA mismatch locks ship gate
+    advGoal.requirements[0].acceptance_check = "Weakened requirement after waiver";
+    fs.writeFileSync(advGoalPath, JSON.stringify(advGoal, null, 2) + "\n", "utf8");
+    const tampered = runCli(["check-goal", advGoalPath], wEnv);
+    assert.equal(tampered.status, 2, tampered.stdout);
+    assert.match(tampered.stdout, /WAIVER_HASH_MISMATCH/);
+
+    pass("adversarial ship-lock waiver receipts & --strict verification");
   }
 
   console.log(`PORTABLE TESTS PASS | ${passed}/${passed} assertions passed`);

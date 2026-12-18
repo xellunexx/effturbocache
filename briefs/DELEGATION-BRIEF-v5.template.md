@@ -1,4 +1,5 @@
 <!-- AUTHOR-ONLY (stripped by check-brief-v5.ps1):
+0b. Prefix Volatility & Spec Evolution (Rule M): Every compiled `.worker.md` starts with `WORKER-PREFIX-v5.md` unchanged at byte 0; put all variable task, path, and slice details strictly after the frozen block -- prompting cannot force a cache hit, discipline earns it. Keep Layer 0 (`WORKER-PREFIX-v5.md`) universal and cold (no host/project paths, dates, deliverables, or single-stack scripts). Put project contracts and stack-specific smoke tools (e.g., `<OPS>\scripts\ui-smoke.mjs`) in Layer 1 (`ENV.md`) or Layer 2 (Section 5 of this brief). On minor non-contradicting clarifications append a `SPEC DELTA`; on real spec pivots snapshot (`lane-snap.ps1`), update `GOAL.json`, and cut a clean new turn (`t<N>b` / `t<N+1>`) instead of patching contradictions into a stale session.
 1. Stage first: Jarvis runs <OPS>\scripts\lane-stage.ps1 -Lane <id> -Project <p> -Base <sha> -Owned <csv> -Kind <KIND> [...]. It writes <LANE>\STAGE.json + STAGE.md. Copy every Section 0b value from STAGE.json / STAGE.md / MACHINE.json; never retype from memory.
 2. Where 0b values come from: STAGE_TIME = STAGE.json staged_at | STAGE_SHA8 = first 8 hex of sha256(<LANE>\STAGE.md) (= STAGE.json stage_md_sha256) | PROJECT = STAGE.json project | ENV_VERSION = maps\<project>\env.json env_version | AGENT_SHELL / AGENT_SHELL_ID = MACHINE.json agents.<agent>.shell / shell_id | DEPS_MODE = STAGE.json deps.mode | RUNTIME_PIN = runtime.measured | NODE_DIR = runtime.nodeDir (the install folder, never the .nodejs shim) | BASE_PASS / BASE_FAIL = baseline.pass / baseline.fail ("skipped" for DESIGN / RESEARCH) | KNOWN_RED = baseline.knownRed or "none" | FULL_MIN = tests.fullMinutes | TEST_CWD = tests.cwd | OWNED_CSV = STAGE.json owned joined with commas (same list everywhere in this brief).
 3. Fill every {{UPPER_SNAKE}} placeholder.
@@ -17,7 +18,7 @@
 - **Identity:** {{AGENT}} ({{MODEL}}). Wrong model -> stop at once: `BLOCKED: wrong model`.
 - **Requested by:** Jarvis for Xel, {{TIMESTAMP_LOCAL}} Europe/Sofia
 - **Read once, in order:**
-  1. `<OPS>\briefs\LANE-RULES-v2.md` (rules A-K; cite by code, G1)
+  1. `<OPS>\briefs\LANE-RULES-v2.md` (rules A-M; cite by code, G1)
   2. This brief
   3. `<LANE>\STAGE.md` (the staged environment, at most 15 lines) and `<OPS>\briefs\SHELL-{{AGENT_SHELL_ID}}.md`
   4. `<OPS>\maps\{{PROJECT}}\CODEMAP.md` (1-read symbol/route/table `@line` index — regenerate with `gen-codemap.mjs` if stale) & `PROJECT_MAP.md` / `IGNORE.md` (if present, H9)

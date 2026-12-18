@@ -135,3 +135,27 @@ Unbreakable across every agent and every lane locally **and on any remote VM / S
 - **K4. Measured check & mandatory report:** Before your final message (and in `HANDOFF.md`), verify live via `lane-procs.ps1 -Mode Audit` (plus remote SSH process check if any VM/SSH command ran) that zero spawned delivery processes remain alive locally or on the VM, and report:
   `PROCESSES: <n> stopped (<names/PIDs or none>) | <m> left running (<final .exe, sanctioned VM service, or operator-approved PIDs, else 0>)`
   Never kill processes you did not start unless explicitly ordered by the operator.
+
+## L. Operator prompts & decision cards (rule L, added 2026-12-13)
+
+Unbreakable across every agent and orchestrator; like rules I1 and K1, no brief, skill, or status-board format may weaken or override L1-L4:
+
+- **L1. Mandatory `ask_question` chat-box card:** Whenever you have access to `ask_question`, ALL operator requests, questions (`Q1..Qn`), design decisions (`D1..Dn`), Rule I3 test rulings, `READY TO SHIP` / `DEPLOY` authorizations, and Rule K3 keep-alive permissions MUST be presented via `ask_question` in the chat box — NEVER buried inside logs, status tables, or verbose output dumps.
+- **L2. Recommended first:** Put the recommended choice first prefixed with `(Recommended)` on each `ask_question` item, batching all pending decisions into one crisp call with plain 1-2 line options.
+- **L3. Zero-noise companion text:** Accompanying text when prompting Xel stays `<= 5` crisp lines (lane, SHA/blocker, clickable link to `status.md` or `HANDOFF.md`).
+- **L4. Headless/CLI fallback:** Only in headless runtimes where `ask_question` is unavailable, write `<LANE>\QUESTIONS.md` per rule A AND open line 1 of the reply with `=== ACTION REQUIRED (XEL) ===` showing `Recommended:` and 1-letter options before anything else.
+
+## M. Prefix volatility & spec-evolution discipline (rule M, added 2026-12-18)
+
+**The Discipline:** Every brief compiled starts with `WORKER-PREFIX-v5.md`, pasted at byte 0, unchanged, before any task-specific content. All workers then share the identical opening so they hit the same prefix cache. Change nothing at the top; put all variable content (the actual task, file paths, slice details, ACs/REQs) strictly *after* the frozen block. Prompting alone cannot force a provider cache hit — it is a discipline, because holding byte 0 constant is what earns consistent prefix-cache hits in practice. Separate layers by change half-life so specs can evolve cleanly without poisoning live agent context.
+
+- **M1. Three volatility layers (cold -> hot):**
+  - **Layer 0 (`WORKER-PREFIX-v5.md`, byte-0 constitution):** Universal operating invariants only (Rules A-M, TDD/debug/verify, trust boundary). ZERO project paths, ZERO host/user paths, ZERO deliverables/ACs/REQs, ZERO dates/timestamps, ZERO project-specific scripts.
+  - **Layer 1 (`maps\<project>\ENV.md` + `CODEMAP.md`, project contract):** Repo paths, runtimes, DB/deploy red lines, stack-specific checks (e.g., `<OPS>\scripts\ui-smoke.mjs`). Versioned via `env_version`; shared across lanes of one project.
+  - **Layer 2 (Brief + `GOAL.json`, turn spec):** `REQ`, `AC`, `Owned`, `Sources`, turn execution. Scoped to one short turn (`<= 40` steps).
+- **M2. Banned from byte 0 (gate-enforced):** Anything mutating faster than ~monthly or specific to one host/project/stack (`C:\lab\...`, `C:\Users\...`, `YYYY-MM-DD` dates, `{{PLACEHOLDER}}` tokens, `REQ-N`/`ACN` deliverables, single-stack script paths like `ui-smoke.mjs`) is forbidden in `WORKER-PREFIX-v5.md`. `check-brief-v5.ps1` refuses to emit `.worker.md` if violated.
+- **M3. Delta vs. Epoch cut (when specs change mid-flight):**
+  - *Minor additive clarification (non-contradicting)* -> append a compact `SPEC DELTA` in the current turn to finish the slice and keep intra-turn KV cache warm.
+  - *Real spec pivot, changed deliverable, or contradicting requirement* -> never worship cache over truth and never patch contradictions onto a stale byte-0 session. Snapshot finished work (`lane-snap.ps1`), update `GOAL.json`, and cut a clean new turn (`t<N>b` / `t<N+1>`) with a freshly gated `.worker.md`. Re-pouring ~3K tokens once beats burning 100K+ tokens on split-brain context.
+- **M4. Batched Layer 0 updates:** Treat edits to `WORKER-PREFIX-v5.md` like a schema migration — batch changes intentionally (weekly/monthly), never tweak byte 0 casually mid-sprint for one lane's quirk.
+- **M5. Never bust intra-turn cache:** Never inject per-step timestamps, random IDs, or mutable counters ahead of stable prompt content inside a running turn.

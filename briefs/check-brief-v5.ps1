@@ -523,6 +523,17 @@ if (-not $NoEmit) {
     $prefixTag = 'prefix=none'
     if (Test-Path -LiteralPath $prefixPath -PathType Leaf) {
         $prefixText = [System.IO.File]::ReadAllText($prefixPath, [System.Text.Encoding]::UTF8).TrimEnd("`r", "`n")
+        $m2Issues = New-Object 'System.Collections.Generic.List[string]'
+        if ([regex]::IsMatch($prefixText, '(?i)[A-Z]:\\(?:lab|Users)\\')) { $m2Issues.Add('hardcoded host/project path (C:\lab\ or C:\Users\)') }
+        if ([regex]::IsMatch($prefixText, '\b20\d{2}-\d{2}-\d{2}\b')) { $m2Issues.Add('hardcoded ISO date (YYYY-MM-DD)') }
+        if ([regex]::IsMatch($prefixText, '\{\{[A-Z0-9_]+\}\}')) { $m2Issues.Add('unfilled template placeholder ({{...}})') }
+        if ([regex]::IsMatch($prefixText, '\b(?:REQ-\d+|AC\d+)\b')) { $m2Issues.Add('turn deliverable ID (REQ-N / ACN)') }
+        if ([regex]::IsMatch($prefixText, '(?i)\bui-smoke\.mjs\b')) { $m2Issues.Add('single-stack script reference (ui-smoke.mjs)') }
+        if ($m2Issues.Count -gt 0) {
+            Write-Output 'CANON FAIL'
+            Write-Output (" - Rule M2 prefix hygiene violation in WORKER-PREFIX-v5.md: $($m2Issues -join '; ')")
+            exit 1
+        }
         $clean = $prefixText + "`r`n`r`n" + $clean
         $prefixTag = "prefix=v5.1($($prefixText.Length)B)"
     }

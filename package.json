@@ -1,6 +1,6 @@
 {
   "name": "effturbocache",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Modular agent workflow toolkit: Portable Core (CLI, Tier 0 regex codemap, GOAL.json ship-lock, local FTS5 MCP, skills) + optional Windows PowerShell 5.1 Orchestrator.",
   "type": "module",
   "bin": {
